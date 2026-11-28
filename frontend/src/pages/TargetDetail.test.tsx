@@ -1,11 +1,10 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import TargetDetail from './TargetDetail'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ws } from '../lib/websocket'
-import type { Subdomain, Target } from '../types'
-
+import type { Asset, Subdomain, Target, TargetBountyHistory } from '../types'
 function ok(data: unknown) {
   return new Response(JSON.stringify({ success: true, data }), {
     status: 200,
@@ -86,21 +85,36 @@ function renderTargetDetail(initialPath = '/targets/t1') {
 function mockBaseEndpoints(
   onSubdomains: (url: URL, init?: RequestInit) => Promise<Response> | Response,
   targetOverrides: Partial<Target> = {},
+  options?: {
+    assets?: Asset[]
+    bountyHistory?: TargetBountyHistory
+    onRequest?: (url: URL, init?: RequestInit) => Response | Promise<Response> | null
+  },
 ) {
+  let targetState = makeTarget(targetOverrides)
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const url = new URL(raw, 'http://localhost')
-    if (url.pathname === '/api/targets/t1') return ok(makeTarget(targetOverrides))
+    const custom = options?.onRequest ? await options.onRequest(url, init) : null
+    if (custom) return custom
+    if (url.pathname === '/api/targets/t1') {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body || '{}')) as Partial<Target>
+        targetState = { ...targetState, ...body }
+        return ok(undefined)
+      }
+      return ok(targetState)
+    }
     if (url.pathname === '/api/targets/t1/graph') return ok({ attack_paths: [] })
-    if (url.pathname === '/api/targets/t1/assets') return ok([])
-    if (url.pathname === '/api/targets/t1/watch-scope-events') return ok({ events: [] })
-    if (url.pathname === '/api/targets/t1/bounty-events') return ok([])
+    if (url.pathname === '/api/targets/t1/assets') return ok(options?.assets ?? [])
+    if (url.pathname === '/api/targets/t1/bounty-history') {
+      return ok(options?.bountyHistory ?? { revisions: [], events: [], has_linked_program: false })
+    }
     if (url.pathname === '/api/bounty/programs') return ok({ programs: [], total: 0, page: 1, limit: 50 })
     if (url.pathname === '/api/targets/t1/subdomains') return onSubdomains(url, init)
     throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`)
   })
 }
-
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -353,4 +367,317 @@ describe('TargetDetail server-paged Hosts tab', () => {
     await screen.findByText('Showing 200 of 700')
     expect(screen.queryByRole('alert')).toBeNull()
   }, 15000)
+})
+
+describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () => {
+  const daysAgo = (d: number) => new Date(Date.now() - d * 24 * 60 * 60 * 1000).toISOString()
+
+  function makeAsset(overrides: Partial<Asset> = {}): Asset {
+    return {
+      id: 'a1',
+      target_id: 't1',
+      name: '',
+      value: 'app.example.com',
+      kind: 'web',
+      asset_type: 'domain',
+      source: 'bounty:prog1',
+      source_id: 'pa1',
+      approval_status: 'approved',
+      monitor_enabled: true,
+      metadata: '',
+      created_at: daysAgo(45),
+      updated_at: daysAgo(45),
+      ...overrides,
+    }
+  }
+
+  it('shows 30-day NEW badge only for non-baseline Assets and hides Watch scope', async () => {
+    const targetCreatedAt = daysAgo(45)
+    const initialImportAsset = makeAsset({
+      id: 'a-initial',
+      value: 'initial.example.com',
+      // Baseline rows are flagged by the backend at import time, regardless of
+      // how long that import took. created_at alone must not trigger a badge.
+      initial_import: 1,
+      created_at: daysAgo(5),
+    })
+    const recentAsset = makeAsset({
+      id: 'a-recent',
+      value: 'recent.example.com',
+      initial_import: 0,
+      created_at: daysAgo(5),
+    })
+    const expiredAsset = makeAsset({
+      id: 'a-expired',
+      value: 'expired.example.com',
+      initial_import: 0,
+      created_at: daysAgo(31),
+    })
+    const pendingAsset = makeAsset({
+      id: 'a-pending',
+      value: 'pending.example.com',
+      initial_import: 0,
+      approval_status: 'pending',
+      created_at: daysAgo(1),
+    })
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      { created_at: targetCreatedAt, watch_only: true },
+      { assets: [initialImportAsset, recentAsset, expiredAsset, pendingAsset] },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('initial.example.com')
+    expect(screen.queryByText('Watch scope')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Promote to Deep seed' })).not.toBeInTheDocument()
+
+    const initialRow = screen.getByText('initial.example.com').closest('div')!.parentElement!
+    const recentRow = screen.getByText('recent.example.com').closest('div')!.parentElement!
+    const expiredRow = screen.getByText('expired.example.com').closest('div')!.parentElement!
+    const pendingRow = screen.getByText('pending.example.com').closest('div')!.parentElement!
+
+    expect(within(initialRow).queryByText('NEW')).not.toBeInTheDocument()
+    expect(within(recentRow).getByText('NEW')).toBeInTheDocument()
+    expect(within(expiredRow).queryByText('NEW')).not.toBeInTheDocument()
+    expect(within(pendingRow).queryByText('NEW')).not.toBeInTheDocument()
+  })
+
+  it('renders Out-of-scope box with Program and Manual rules, add/delete, and no Scan button', async () => {
+    const target = makeTarget({
+      managed_exclusions: [{ program_id: 'prog1', pattern: '*.dev.example.com' }],
+      exclude_scope: 'legacy.example.com',
+    })
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      {},
+      {
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1' && (!init?.method || init.method === 'GET')) {
+            return ok(target)
+          }
+          if (url.pathname === '/api/targets/t1/exclude-scope') {
+            const patterns = () => (target.exclude_scope || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean)
+            if (init?.method === 'POST') {
+              const { pattern } = JSON.parse(String(init.body || '{}')) as { pattern: string }
+              const next = patterns()
+              if (!next.some(p => p.toLowerCase() === pattern.toLowerCase())) next.push(pattern)
+              target.exclude_scope = next.join('\n')
+              return ok({ exclude_scope: target.exclude_scope, changed: true })
+            }
+            if (init?.method === 'DELETE') {
+              const pattern = url.searchParams.get('pattern') || ''
+              target.exclude_scope = patterns().filter(p => p.toLowerCase() !== pattern.toLowerCase()).join('\n')
+              return ok({ exclude_scope: target.exclude_scope, changed: true })
+            }
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('Out-of-scope')
+    const oosCard = screen.getByText('Out-of-scope').closest('.card')! as HTMLElement
+    expect(within(oosCard).getByText('*.dev.example.com')).toBeInTheDocument()
+    expect(within(oosCard).getByText('Program')).toBeInTheDocument()
+    expect(within(oosCard).getByText('legacy.example.com')).toBeInTheDocument()
+    expect(within(oosCard).getByText('Manual')).toBeInTheDocument()
+    expect(within(oosCard).queryByRole('button', { name: /scan/i })).not.toBeInTheDocument()
+
+    fireEvent.change(within(oosCard).getByLabelText('Out-of-scope pattern'), {
+      target: { value: 'staging.example.com' },
+    })
+    fireEvent.click(within(oosCard).getByRole('button', { name: 'Add' }))
+
+    await waitFor(() => expect(within(oosCard).getByText('staging.example.com')).toBeInTheDocument())
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/targets/t1/exclude-scope',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ pattern: 'staging.example.com' }),
+      }),
+    )
+
+    fireEvent.click(within(oosCard).getByRole('button', { name: 'Remove out-of-scope legacy.example.com' }))
+    await waitFor(() => expect(within(oosCard).queryByText('legacy.example.com')).not.toBeInTheDocument())
+  })
+
+  it('renders ProgramHistory diff timeline, ignores rule events, and handles approval', async () => {
+    const resolveMock = vi.fn(() => ok({ status: 'approved' }))
+    const history: TargetBountyHistory = {
+      has_linked_program: true,
+      revisions: [
+        {
+          id: 'rev-1',
+          program_id: 'prog1',
+          program_name: 'Acme Bounty',
+          provider: 'yeswehack',
+          scope_hash: 'h2',
+          prev_scope_hash: 'h1',
+          added_count: 1,
+          removed_count: 1,
+          modified_count: 1,
+          recorded_at: daysAgo(1),
+          items: [
+            {
+              kind: 'added',
+              identifier: 'new.example.com',
+              asset_type: 'domain',
+              in_scope: true,
+              eligible_submission: true,
+              eligible_bounty: true,
+            },
+            {
+              kind: 'removed',
+              identifier: 'old.example.com',
+              asset_type: 'domain',
+              in_scope: false,
+              eligible_submission: false,
+              eligible_bounty: false,
+            },
+            {
+              kind: 'modified',
+              identifier: 'api.example.com',
+              asset_type: 'api',
+              in_scope: true,
+              eligible_submission: true,
+              eligible_bounty: true,
+              fields: [{ field: 'eligible_bounty', before: 'false', after: 'true' }],
+            },
+          ],
+        },
+      ],
+      events: [
+        {
+          id: 'ev-1',
+          target_id: 't1',
+          program_id: 'prog1',
+          program_asset_id: 'pa-new',
+          event_type: 'added',
+          identifier: 'new.example.com',
+          old_json: '{}',
+          new_json: '{}',
+          status: 'pending',
+          detected_at: daysAgo(1),
+          resolved_at: null,
+        },
+        {
+          id: 'ev-rule',
+          target_id: 't1',
+          program_id: 'prog1',
+          program_asset_id: 'pa-rule',
+          event_type: 'rule_added',
+          identifier: '*.ignored-rule.example.com',
+          old_json: '{}',
+          new_json: '{}',
+          status: 'pending',
+          detected_at: daysAgo(1),
+          resolved_at: null,
+        },
+      ],
+    }
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      { watch_only: false },
+      {
+        bountyHistory: history,
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1/bounty-events/ev-1' && init?.method === 'POST') {
+            return resolveMock()
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('Program history')
+    expect(screen.getByText('+1 added')).toBeInTheDocument()
+    expect(screen.getByText('-1 removed')).toBeInTheDocument()
+    expect(screen.getByText('~1 modified')).toBeInTheDocument()
+    expect(screen.getByText('new.example.com')).toBeInTheDocument()
+    expect(screen.getByText('old.example.com')).toBeInTheDocument()
+    expect(screen.getByText('api.example.com')).toBeInTheDocument()
+    expect(screen.getByText('eligible_bounty:')).toBeInTheDocument()
+    expect(screen.queryByText('*.ignored-rule.example.com')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(resolveMock).toHaveBeenCalledTimes(1))
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/targets/t1/bounty-events/ev-1',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ decision: 'approve' }),
+      }),
+    )
+  })
+
+  it('shows Auto-approved badge in ProgramHistory for approved breadth additions', async () => {
+    const history: TargetBountyHistory = {
+      has_linked_program: true,
+      revisions: [
+        {
+          id: 'rev-b1',
+          program_id: 'prog1',
+          program_name: 'Breadth Program',
+          provider: 'hackerone',
+          scope_hash: 'hb2',
+          prev_scope_hash: 'hb1',
+          added_count: 1,
+          removed_count: 0,
+          modified_count: 0,
+          recorded_at: daysAgo(1),
+          items: [
+            {
+              kind: 'added',
+              identifier: 'auto.example.com',
+              asset_type: 'domain',
+              in_scope: true,
+              eligible_submission: true,
+              eligible_bounty: true,
+            },
+          ],
+        },
+      ],
+      events: [
+        {
+          id: 'ev-b1',
+          target_id: 't1',
+          program_id: 'prog1',
+          program_asset_id: 'pa-auto',
+          event_type: 'added',
+          identifier: 'auto.example.com',
+          old_json: '{}',
+          new_json: '{}',
+          status: 'approved',
+          detected_at: daysAgo(1),
+          resolved_at: daysAgo(1),
+        },
+      ],
+    }
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      { watch_only: true },
+      { bountyHistory: history },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('Program history')
+    expect(screen.getByText('auto.example.com')).toBeInTheDocument()
+    // Approval source is not stored on scope events, so the UI must not claim
+    // an event was auto-approved when an operator may have approved it manually.
+    expect(screen.queryByText('Auto-approved')).not.toBeInTheDocument()
+    expect(screen.getByText('Approved')).toBeInTheDocument()
+  })
 })

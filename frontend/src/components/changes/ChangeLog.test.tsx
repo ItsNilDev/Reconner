@@ -93,7 +93,7 @@ function matchesDefaultView(r: ChangeEntry): boolean {
     const newCode = r.new_status || parsed.newCode || 0
     return oldCode >= 100 && oldCode <= 599 && newCode >= 100 && newCode <= 599 && oldCode !== newCode
   }
-  if (r.source === 'bounty' || r.source === 'watch_scope') return true
+  if (r.source === 'bounty') return true
   if (r.source === 'notification' && r.change_type === 'new_host') return true
   return false
 }

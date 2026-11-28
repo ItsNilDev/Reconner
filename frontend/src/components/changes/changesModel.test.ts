@@ -204,7 +204,7 @@ describe('scopeEventSummary', () => {
     const base = { change_type: 'scope_landed', url: 'api.example.test' }
     expect(scopeEventSummary({ ...base, source: 'bounty', scope_status: 'pending', program_id: 'p1' })).toContain('Scope proposed.')
     expect(scopeEventSummary({ ...base, source: 'bounty', scope_status: 'superseded', program_id: 'p1' })).toContain('Proposal superseded.')
-    expect(scopeEventSummary({ ...base, source: 'watch_scope', program_id: 'p1' })).toContain('Host landed.')
+    expect(scopeEventSummary({ ...base, source: 'notification', program_id: 'p1' })).toContain('Host landed.')
     expect(scopeEventSummary({ change_type: 'out_of_scope', url: 'api.example.test' })).toContain('Removed from eligible scope.')
   })
 })

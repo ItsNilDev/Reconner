@@ -96,7 +96,7 @@ func parseChangesSince(raw string) string {
 	return raw
 }
 
-// changesFeedQuery builds the five-source UNION and the shared WHERE clause.
+// changesFeedQuery builds the four-source UNION and the shared WHERE clause.
 // ownerArgs are the owner- and target-scope placeholders inside the UNION;
 // filterArgs are the placeholders in the WHERE clause. Read state is joined
 // by the caller so count queries stay cheap.
@@ -170,32 +170,6 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 		args = append(args, targetID)
 	}
 
-	// Watch scope landings are a distinct origin. They keep their recorded
-	// event type (landed, re_eligible, or out_of_scope); current eligibility is
-	// separate metadata, so a later loss of scope cannot rewrite history.
-	sourceWatchScope := `SELECT we.id, 'watch_scope' AS source, we.target_id,
-		COALESCE(t.domain,'') AS target_name,
-		CASE WHEN json_valid(we.metadata) THEN COALESCE(json_extract(we.metadata,'$.task_id'),'') ELSE '' END AS task_id,
-		COALESCE(we.identifier,'') AS url,
-		CASE WHEN we.event_type='landed' THEN 'scope_landed'
-		     WHEN we.event_type='re_eligible' THEN 'scope_re_eligible'
-		     ELSE COALESCE(we.event_type,'') END AS change_type,
-		'assets' AS category, 'info' AS severity, '' AS old_value,
-		COALESCE(we.identifier,'') AS new_value, COALESCE(we.metadata,'{}') AS metadata,
-		COALESCE(we.detected_at,'') AS detected_at,
-		COALESCE(we.program_id,'') AS program_id, COALESCE(we.asset_id,'') AS program_asset_id,
-		'' AS scope_status, '' AS resolved_at, 0 AS old_status, 0 AS new_status
-		FROM watch_scope_events we JOIN targets t ON t.id=we.target_id WHERE 1=1
-		  AND COALESCE(CASE WHEN json_valid(we.metadata) THEN json_extract(we.metadata,'$.baseline') ELSE 0 END, 0) <> 1`
-	if !isAdmin {
-		sourceWatchScope += ` AND t.owner_id=?`
-		args = append(args, uid)
-	}
-	if targetID != "" {
-		sourceWatchScope += ` AND we.target_id=?`
-		args = append(args, targetID)
-	}
-
 	sourceNotification := `SELECT n.id, 'notification' AS source, COALESCE(n.target_id,'') AS target_id,
 		COALESCE(t.domain,'') AS target_name, '' AS task_id,
 		COALESCE(n.url,'') AS url, COALESCE(n.type,'') AS change_type,
@@ -218,7 +192,7 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 	}
 
 	unionSQL := `( ` + sourceMonitor + ` UNION ALL ` + sourceWatch + ` UNION ALL ` +
-		sourceScope + ` UNION ALL ` + sourceWatchScope + ` UNION ALL ` + sourceNotification + ` )`
+		sourceScope + ` UNION ALL ` + sourceNotification + ` )`
 
 	// Build derived status codes in a wrapper around the UNION. Source aliases
 	// (mc/wc/se/n) differ and the sources are not uniform, so referencing x.*
@@ -242,7 +216,7 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 	// Apply it before COUNT and LIMIT so pagination and Mark all read cannot
 	// hide behind a page of routine monitor diffs (A11).
 	if q.Get("default_view") == "1" {
-		filters = append(filters, `((x.source='watch' AND x.change_type='new_subdomain') OR (x.source IN ('watch','monitor') AND x.change_type IN ('status_change','http_change','page_change') AND x.status_old BETWEEN 100 AND 599 AND x.status_new BETWEEN 100 AND 599 AND x.status_old <> x.status_new) OR x.source IN ('bounty','watch_scope') OR (x.source='notification' AND x.change_type='new_host'))`)
+		filters = append(filters, `((x.source='watch' AND x.change_type='new_subdomain') OR (x.source IN ('watch','monitor') AND x.change_type IN ('status_change','http_change','page_change') AND x.status_old BETWEEN 100 AND 599 AND x.status_new BETWEEN 100 AND 599 AND x.status_old <> x.status_new) OR x.source = 'bounty' OR (x.source='notification' AND x.change_type='new_host'))`)
 	}
 	if eventID := q.Get("event_id"); eventID != "" {
 		filters = append(filters, `x.id=?`)
@@ -305,7 +279,7 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 			predicates = append(predicates, `x.change_type IN ('new_subdomain','new_host')`)
 		}
 		if hasScope {
-			predicates = append(predicates, `x.source IN ('bounty','watch_scope')`)
+			predicates = append(predicates, `x.source = 'bounty'`)
 		}
 		if hasStatus {
 			predicates = append(predicates, `(x.source IN ('watch','monitor') AND ((x.change_type IN ('status_change','http_change','page_change') AND x.status_old BETWEEN 100 AND 599 AND x.status_new BETWEEN 100 AND 599 AND x.status_old <> x.status_new) OR x.change_type = 'redirect_change'))`)

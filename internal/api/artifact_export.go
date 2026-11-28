@@ -203,7 +203,7 @@ func targetArtifactDatasets(targetID string) []artifactDataset {
 		"css_files", "parameters", "directory_findings", "admin_panel_findings", "backup_findings",
 		"open_redirect_findings", "nuclei_findings", "monitoring_changes", "vuln_findings",
 		"blind_xss_probes", "oob_probes", "open_ports",
-		"watch_round_changes", "watch_scope_events", "watch_hosts",
+		"watch_round_changes", "watch_hosts",
 		"bounty_scope_events", "http_observation_baselines", "project_programs",
 	}
 	datasets := make([]artifactDataset, 0, len(byTarget)+8)

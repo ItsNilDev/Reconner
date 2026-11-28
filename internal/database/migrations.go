@@ -221,6 +221,12 @@ func RunMigrations(db *DB) error {
 		alterTargetsAddWatchStaggerPending,
 		alterTargetsAddWatchScopeBaselined,
 		createPerfPaginationIndexes,
+		createBountyProgramRevisionsTable,
+		alterBountyProgramRevisionsAddDecisionSource,
+		// Legacy asset rows are baseline scope, never NEW. Later insertions set
+		// initial_import=0 explicitly.
+		alterAssetsAddInitialImport,
+		alterWatchScopeEventsAddArchived,
 	}
 
 	for i, m := range migrations {
@@ -251,6 +257,12 @@ func RunMigrations(db *DB) error {
 	}
 	if err := backfillManagedScope(db); err != nil {
 		return fmt.Errorf("managed scope migration failed: %w", err)
+	}
+	if err := backfillBountyProgramRevisions(db); err != nil {
+		return fmt.Errorf("program revision backfill failed: %w", err)
+	}
+	if err := cleanupWatchScopeAssets(db); err != nil {
+		return fmt.Errorf("watch scope asset cleanup failed: %w", err)
 	}
 	if err := normalizeHTTPServiceURLs(db); err != nil {
 		return fmt.Errorf("HTTP service URL normalization failed: %w", err)
@@ -2435,4 +2447,78 @@ func backfillWatchScopeBaselined(db *DB) error {
 			OR EXISTS(SELECT 1 FROM watch_scope_events wse WHERE wse.target_id = targets.id)
 		)`)
 	return err
+}
+
+const alterAssetsAddInitialImport = `ALTER TABLE assets ADD COLUMN initial_import INTEGER NOT NULL DEFAULT 1;`
+
+// Archived watch scope events are retained for audit history but no longer
+// feed the changes stream. A column (rather than DELETE) keeps the trail
+// recoverable and avoids orphaning change_seen rows.
+const alterWatchScopeEventsAddArchived = `ALTER TABLE watch_scope_events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`
+
+const createBountyProgramRevisionsTable = `
+CREATE TABLE IF NOT EXISTS bounty_program_revisions (
+	id TEXT PRIMARY KEY,
+	program_id TEXT NOT NULL,
+	scope_hash TEXT NOT NULL,
+	prev_scope_hash TEXT DEFAULT '',
+	added_count INTEGER NOT NULL DEFAULT 0,
+	removed_count INTEGER NOT NULL DEFAULT 0,
+	modified_count INTEGER NOT NULL DEFAULT 0,
+	diff_json TEXT NOT NULL DEFAULT '[]',
+	decision_source TEXT NOT NULL DEFAULT 'sync',
+	recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+	FOREIGN KEY (program_id) REFERENCES bounty_programs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_bounty_program_revisions_prog_time ON bounty_program_revisions(program_id, recorded_at DESC, id DESC);`
+
+const alterBountyProgramRevisionsAddDecisionSource = `ALTER TABLE bounty_program_revisions ADD COLUMN decision_source TEXT NOT NULL DEFAULT 'sync';`
+
+// backfillBountyProgramRevisions seeds one baseline revision for programs that
+// already have scope but no history. This keeps pre-upgrade scope visible in
+// Program History instead of looking like a broken pipeline.
+func backfillBountyProgramRevisions(db *DB) error {
+	_, err := db.Exec(`INSERT INTO bounty_program_revisions(
+		id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source,recorded_at)
+		SELECT lower(hex(randomblob(16))), p.id, COALESCE(p.scope_hash,''), '',
+			COUNT(*), 0, 0, COALESCE(json_group_array(json_object(
+				'kind','added','identifier',a.identifier,'asset_type',a.asset_type,
+				'in_scope',a.in_scope,'eligible_submission',a.eligible_submission,
+				'eligible_bounty',a.eligible_bounty)),'[]'), 'baseline', CURRENT_TIMESTAMP
+		FROM bounty_programs p
+		JOIN bounty_program_assets a ON a.program_id=p.id AND a.active=1
+		WHERE COALESCE(p.scope_hash,'') <> ''
+		  AND NOT EXISTS (SELECT 1 FROM bounty_program_revisions r WHERE r.program_id=p.id)
+		GROUP BY p.id`)
+	return err
+}
+
+// cleanupWatchScopeAssets converts operator-promoted watch:scope URL rows to
+// manual assets, retires unpromoted watch:scope subdomain rows without ever
+// leaving a project with zero approved scannable assets, and archives (rather
+// than deletes) historical watch_scope_events.
+func cleanupWatchScopeAssets(db *DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, stmt := range []string{
+		// Clear source_id so a converted row is no longer tracked as an upstream
+		// bounty asset (which would otherwise make it immortal scope).
+		`UPDATE assets SET source = 'manual', source_id = '' WHERE source = 'watch:scope' AND asset_type = 'url'`,
+		// Only remove landed subdomains when the project keeps another approved,
+		// scannable asset. This preserves the same invariant as asset deletion.
+		`DELETE FROM assets WHERE source = 'watch:scope' AND asset_type = 'subdomain'
+		 AND EXISTS (SELECT 1 FROM assets AS keep WHERE keep.target_id = assets.target_id AND keep.id <> assets.id
+		   AND COALESCE(keep.approval_status,'approved') = 'approved'
+		   AND COALESCE(keep.asset_type,'domain') IN ('domain','wildcard','url','page','js','api','ip','cidr'))`,
+		`UPDATE watch_scope_events SET archived = 1 WHERE COALESCE(archived, 0) = 0`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

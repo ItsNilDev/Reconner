@@ -214,9 +214,6 @@ type Notifier interface {
 	// A watch round never sends the deep start/phase/finish messages.
 	NotifyWatchScanStarted(taskID, targetID, domain string)
 	NotifyWatchScanFinished(taskID, targetID, domain, status string, duration time.Duration, stats map[string]int, skippedSummary string)
-	// NotifyScopeLanded delivers the grouped scope-landed alert. The scheduler
-	// owns the event key, so the outbox deduplicates the whole window.
-	NotifyScopeLanded(eventKey, summary string, hosts []string)
 	// NotifyNewHosts delivers the grouped "first seen alive" alert for one watch
 	// round. The scheduler owns the event key, so the outbox dedupes the window.
 	NotifyNewHosts(eventKey, summary string, hosts []string, targetID string)
@@ -297,12 +294,12 @@ type Scheduler struct {
 	// memoryLog separately dedupes cgroup/host pressure warnings. Memory pressure
 	// is handled by admission control; repeated runtime.GC calls cannot reclaim
 	// Chromium/nuclei/sqlmap child processes and only add CPU churn.
-	memoryLog atomic.Bool
-	stopCh    chan struct{}
+	memoryLog  atomic.Bool
+	stopCh     chan struct{}
 	watchNudge chan struct{}
-	stopOnce  sync.Once
-	stopping  bool
-	wg        sync.WaitGroup
+	stopOnce   sync.Once
+	stopping   bool
+	wg         sync.WaitGroup
 
 	pauseMu    sync.Mutex
 	paused     map[string]bool               // taskID -> paused (gate checked between modules)
@@ -583,7 +580,6 @@ func (s *Scheduler) Start() {
 	// tier-scoped: deep rows and every finding row survive.
 	s.wg.Add(1)
 	go s.retentionScheduler()
-	s.reclaimClaimedScopeLandings(context.Background())
 
 	// A project that is a breadth project but no longer 'web' cannot run a
 	// watch round. Tell the operator once per state change.
@@ -2881,9 +2877,6 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 	// a row are tolerated. The timestamp is always written, even when the watch
 	// lane is saturated.
 	if taskType == watchScanType {
-		// The durable baseline flag is owned by the successful Round-1 landing
-		// in scanner.LandWatchScopeHostsWithBaseline. Latching it here on any
-		// finished round would hide a skipped/partial baseline forever.
 		s.applyWatchTerminalRules(targetID, finalStatus)
 	}
 	terminalTargetStatus := "idle"
@@ -3554,6 +3547,14 @@ func (s *Scheduler) notifyBountyScopeEvent(ctx context.Context, targetID, progra
 			"target_id": targetID, "program_id": programID, "event_type": eventType, "identifier": identifier,
 		})
 	}
+	// A breadth (watch-only) project scans via watch rounds, not the favorite
+	// auto-scan path. Wake the scheduler so a newly approved asset is picked up
+	// promptly; NudgeWatch itself honours pause and stagger state.
+	var watchOnly int
+	_ = s.db.QueryRow(`SELECT COALESCE(watch_only,0) FROM targets WHERE id=?`, targetID).Scan(&watchOnly)
+	if watchOnly == 1 {
+		s.NudgeWatch()
+	}
 	var domain string
 	if err := s.db.QueryRow(`SELECT COALESCE(NULLIF(TRIM(name),''), domain) FROM targets WHERE id=?`, targetID).Scan(&domain); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		if s.logger != nil {
@@ -3588,8 +3589,6 @@ func (s *Scheduler) notifyBountyScopeEvent(ctx context.Context, targetID, progra
 	// A breadth (watch-only) project never runs the favorite auto-scan: its
 	// watch round is the scan. The program scope change only brings the next
 	// watch round forward, so the new asset is picked up quickly.
-	var watchOnly int
-	_ = s.db.QueryRow(`SELECT COALESCE(watch_only,0) FROM targets WHERE id=?`, targetID).Scan(&watchOnly)
 	if watchOnly == 1 {
 		_, _ = s.db.Exec(`UPDATE targets SET watch_next_run=CURRENT_TIMESTAMP
 			WHERE id=? AND watch_only=1 AND COALESCE(watch_paused,0)=0`, targetID)
@@ -4277,20 +4276,13 @@ func (s *Scheduler) notifyScanDone(taskID, targetID, domain, taskType, status st
 		"verified":   vulns + nuclei + backups + redirects + jsFindings,
 	}
 	if taskType == watchScanType {
-		// Round health: how many first-seen-alive hosts this round announced,
-		// and how many eligible scope hosts landed. Both come from the round's
-		// own audit rows, not from a global count.
-		var newHosts, landed int
+		// Round health: how many first-seen-alive hosts this round announced.
+		var newHosts int
 		_ = s.db.QueryRow(`SELECT COUNT(*) FROM watch_round_changes WHERE task_id=? AND change_type='new_subdomain'`, taskID).Scan(&newHosts)
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM watch_scope_events
-			WHERE target_id=? AND event_type IN ('landed','re_eligible') AND detected_at>=?
-			AND COALESCE(CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.baseline') ELSE 0 END, 0) <> 1`,
-			targetID, startedAt.UTC().Format("2006-01-02 15:04:05")).Scan(&landed)
 		stats["new_hosts"] = newHosts
-		stats["landed"] = landed
-		// The bell stays quiet on a normal round. It only shows specific
-		// changes: scope landed and watch rounds stopped. Telegram still gets
-		// the grouped round result through NotifyWatchScanFinished.
+		// Scope landings are now bounty scope-change events, not watch-round
+		// stats. Reporting a hardcoded 0 here was always misleading.
+		// Telegram still gets the grouped round result via NotifyWatchScanFinished.
 		s.notifier.NotifyWatchScanFinished(taskID, targetID, domain, status, duration, stats, watchModulesSkippedSummary())
 		return
 	}
@@ -4335,7 +4327,6 @@ func (s *Scheduler) bountyCatalogScheduler() {
 		cancel()
 	}
 	syncCatalog("Initial")
-	s.sweepWatchScope()
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -4344,37 +4335,7 @@ func (s *Scheduler) bountyCatalogScheduler() {
 			return
 		case <-ticker.C:
 			syncCatalog("Scheduled")
-			s.sweepWatchScope()
 		}
-	}
-}
-
-// sweepWatchScope marks landed hosts that fell out of the eligible program
-// scope. It runs in the program reconciliation tick, NOT inside a watch round:
-// a round only ADDS hosts. A project that was flipped back to Deep still gets
-// its markers updated.
-func (s *Scheduler) sweepWatchScope() {
-	// Visit every project, not just current breadth projects. A project flipped
-	// back to Deep can still hold landed watch:scope hosts that fell out of the
-	// eligible program set; its markers must be refreshed too.
-	rows, err := s.db.Query(`SELECT id FROM targets`)
-	if err != nil {
-		return
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	for _, id := range ids {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		scanner.SweepWatchScopeOutOfScope(ctx, s.db, id, func(level, module, message string) {
-			s.logger.Info("Watch scope sweep", "target", id, "message", message)
-		})
-		cancel()
 	}
 }
 

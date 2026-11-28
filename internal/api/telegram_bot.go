@@ -1451,9 +1451,9 @@ func (b *TelegramBot) NotifyWatchScanStarted(taskID, targetID, domain string) {
 // host counts it produced. It stays off by default per chat: with many watch
 // projects this message repeats every round.
 func (b *TelegramBot) NotifyWatchScanFinished(taskID, targetID, domain, status string, duration time.Duration, stats map[string]int, skippedSummary string) {
-	text := fmt.Sprintf("Watch round %s\nTarget: %s\nDuration: %s\nHosts seen: %d · Alive: %d\nNew hosts: %d · Scope landed: %d",
+	text := fmt.Sprintf("Watch round %s\nTarget: %s\nDuration: %s\nHosts seen: %d · Alive: %d\nNew hosts: %d",
 		status, b.targetLabel(context.Background(), targetID, domain), shortDuration(duration), stats["subdomains"], stats["alive"],
-		stats["new_hosts"], stats["landed"])
+		stats["new_hosts"])
 	if skippedSummary != "" {
 		text += "\n" + skippedSummary
 	}

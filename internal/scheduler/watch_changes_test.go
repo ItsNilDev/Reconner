@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"github.com/recon-platform/internal/scanner"
 )
 
 func TestWatchHTTPServicesFromDatabase(t *testing.T) {
@@ -290,32 +288,6 @@ func TestEmitWatchNewHostsGroupsIdenticalFingerprints(t *testing.T) {
 	}
 }
 
-func TestFlushScopeLandingsClosesAuditSilently(t *testing.T) {
-	s := newTestScheduler(t)
-	if _, err := s.db.Exec(`INSERT INTO targets (id, domain) VALUES ('t1','example.com')`); err != nil {
-		t.Fatalf("insert target: %v", err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO watch_scope_events
-		(id,target_id,identifier,event_type,announced) VALUES ('we-1','t1','a.example','landed',0)`); err != nil {
-		t.Fatalf("insert scope event: %v", err)
-	}
-
-	s.flushScopeLandings()
-
-	var announced int
-	if err := s.db.QueryRow(`SELECT announced FROM watch_scope_events WHERE id='we-1'`).Scan(&announced); err != nil || announced != 1 {
-		t.Fatalf("announced = %d, err = %v, want 1", announced, err)
-	}
-	var bells int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM notifications`).Scan(&bells); err != nil || bells != 0 {
-		t.Fatalf("notifications = %d, err = %v, want 0 (landing writes no bell)", bells, err)
-	}
-	var feedRows int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM watch_round_changes`).Scan(&feedRows); err != nil || feedRows != 0 {
-		t.Fatalf("watch feed rows = %d, err = %v, want 0", feedRows, err)
-	}
-}
-
 func TestPruneOrphanChangeSeen(t *testing.T) {
 	s := newTestScheduler(t)
 	now := time.Now().UTC().Format("2006-01-02 15:04:05")
@@ -566,54 +538,6 @@ func TestEmitWatchNewHostsSkipsDeadHosts(t *testing.T) {
 	}
 }
 
-func TestFlushScopeLandingsSkipsOutOfScope(t *testing.T) {
-	s := newTestScheduler(t)
-	_, _ = s.db.Exec(`INSERT INTO targets (id, domain) VALUES ('scope-t','example.test')`)
-	_, _ = s.db.Exec(`INSERT INTO watch_scope_events (id,target_id,identifier,event_type,announced,detected_at)
-		VALUES ('lost','scope-t','a.example.test','out_of_scope',0,datetime('now')),
-		       ('landed','scope-t','b.example.test','landed',0,datetime('now'))`)
-	s.flushScopeLandings()
-	var lost, landed int
-	if err := s.db.QueryRow(`SELECT announced FROM watch_scope_events WHERE id='lost'`).Scan(&lost); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.db.QueryRow(`SELECT announced FROM watch_scope_events WHERE id='landed'`).Scan(&landed); err != nil {
-		t.Fatal(err)
-	}
-	if lost != 1 {
-		t.Fatalf("out_of_scope announced=%d, want 1 (consumed without alert)", lost)
-	}
-	if landed != 2 && landed != 1 {
-		t.Fatalf("landed announced=%d, want claimed/sent", landed)
-	}
-}
-
-// A window with no landed or re_eligible rows must still consume out_of_scope
-// history. No notifier is configured, so the row must close without a message.
-func TestFlushScopeLandingsConsumesOutOfScopeWithoutLandings(t *testing.T) {
-	s := newTestScheduler(t)
-	_, _ = s.db.Exec(`INSERT INTO targets (id, domain) VALUES ('scope-t','example.test')`)
-	_, _ = s.db.Exec(`INSERT INTO watch_scope_events (id,target_id,identifier,event_type,announced,detected_at)
-		VALUES ('lost','scope-t','a.example.test','out_of_scope',0,datetime('now'))`)
-
-	s.flushScopeLandings()
-
-	var announced int
-	if err := s.db.QueryRow(`SELECT announced FROM watch_scope_events WHERE id='lost'`).Scan(&announced); err != nil {
-		t.Fatal(err)
-	}
-	if announced != 1 {
-		t.Fatalf("out_of_scope announced=%d, want 1 (consumed in an empty landing window)", announced)
-	}
-	var bells int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM notifications`).Scan(&bells); err != nil {
-		t.Fatal(err)
-	}
-	if bells != 0 {
-		t.Fatalf("notifications=%d, want 0 (no notifier message required)", bells)
-	}
-}
-
 func TestEmitWatchNewHostsBaselineFallbackAfterTaskPrune(t *testing.T) {
 	s := newTestScheduler(t)
 	ctx := context.Background()
@@ -751,71 +675,5 @@ func TestEmitWatchNewHostsNotificationMetadata(t *testing.T) {
 	}
 	if meta.Total != 1 || meta.TaskID != "round-meta" {
 		t.Errorf("metadata total/task_id = %d/%q, want 1/round-meta", meta.Total, meta.TaskID)
-	}
-}
-
-type scopeLandedRecorder struct {
-	calls []struct {
-		eventKey string
-		summary  string
-		hosts    []string
-	}
-}
-
-func (r *scopeLandedRecorder) NotifyScanStarted(string, string, string)                          {}
-func (r *scopeLandedRecorder) NotifyPhaseFinished(string, string, string, string, string, time.Duration, int, int) {}
-func (r *scopeLandedRecorder) NotifyScanFinished(string, string, string, string, time.Duration, map[string]int) {}
-func (r *scopeLandedRecorder) NotifyNewVuln(string, string, string, string, string, string, string) {}
-func (r *scopeLandedRecorder) NotifyMonitorChange(string, string, string, string, string, string, string, ...string) {}
-func (r *scopeLandedRecorder) NotifyHTTPStatus(string, string, string, string, string, string, string, string) {}
-func (r *scopeLandedRecorder) NotifyProgramScope(string, string, string, string, string, string) {}
-func (r *scopeLandedRecorder) NotifyWatchScanStarted(string, string, string)                     {}
-func (r *scopeLandedRecorder) NotifyWatchScanFinished(string, string, string, string, time.Duration, map[string]int, string) {}
-func (r *scopeLandedRecorder) NotifyNewHosts(string, string, []string, string)                   {}
-func (r *scopeLandedRecorder) NotifyScopeLanded(eventKey, summary string, hosts []string) {
-	r.calls = append(r.calls, struct {
-		eventKey string
-		summary  string
-		hosts    []string
-	}{eventKey: eventKey, summary: summary, hosts: append([]string(nil), hosts...)})
-}
-
-func TestFlushScopeLandingsSkipsRound1BaselineAndSendsRound2(t *testing.T) {
-	s := newTestScheduler(t)
-	rec := &scopeLandedRecorder{}
-	s.SetNotifier(rec)
-	ctx := context.Background()
-	for _, stmt := range []string{
-		`INSERT INTO targets(id,domain,watch_only) VALUES('t-flush','flush.test',1)`,
-		`INSERT INTO bounty_programs(id,provider,external_id,handle,name) VALUES('p-flush','hackerone','p-flush','flush','Flush')`,
-		`INSERT INTO project_programs(target_id,program_id) VALUES('t-flush','p-flush')`,
-		`INSERT INTO bounty_program_assets(id,program_id,external_id,identifier,asset_type,is_wildcard) VALUES('a-flush','p-flush','ext-flush','*.flush.test','domain',1)`,
-	} {
-		if _, err := s.db.Exec(stmt); err != nil {
-			t.Fatalf("setup %q: %v", stmt, err)
-		}
-	}
-
-	// Round 1 baseline landing -> announced=1, flushScopeLandings sends no alert.
-	scanner.LandWatchScopeHosts(scanner.WithTaskID(ctx, "round-1"), s.db, "t-flush", []string{"one.flush.test"}, nil)
-	s.flushScopeLandings()
-	if len(rec.calls) != 0 {
-		t.Fatalf("Round 1 NotifyScopeLanded calls = %d, want 0", len(rec.calls))
-	}
-
-	// Round 2 incremental landing -> announced=0, flushScopeLandings sends alert.
-	if _, err := s.db.Exec(`INSERT INTO tasks(id,target_id,type,status,priority,modules,total) VALUES('round-1','t-flush','watch_scan','finished',1,'[]',2)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`UPDATE targets SET watch_scope_baselined=1 WHERE id='t-flush'`); err != nil {
-		t.Fatal(err)
-	}
-	scanner.LandWatchScopeHosts(scanner.WithTaskID(ctx, "round-2"), s.db, "t-flush", []string{"one.flush.test", "two.flush.test"}, nil)
-	s.flushScopeLandings()
-	if len(rec.calls) != 1 {
-		t.Fatalf("Round 2 NotifyScopeLanded calls = %d, want 1", len(rec.calls))
-	}
-	if len(rec.calls[0].hosts) != 1 || rec.calls[0].hosts[0] != "two.flush.test" {
-		t.Fatalf("Round 2 NotifyScopeLanded hosts = %v, want [two.flush.test]", rec.calls[0].hosts)
 	}
 }

@@ -56,7 +56,7 @@ type ScanDraft = {
   watchHTTPThreads: number; watchHTTPRateLimit: number; watchRoundsMinGap: number;
   watchRoundIntervalHours: number;
   watchSourceTimeoutMinutes: number; watchSources: string[];
-  watchRowsRetentionDays: number; watchScopeEventsRetentionDays: number; watchChangesRetentionDays: number;
+  watchRowsRetentionDays: number; watchChangesRetentionDays: number;
   watchNotifyHostCap: number; watchFailLimit: number;
 }
 
@@ -92,7 +92,6 @@ const scanDraftFrom = (sc: ScanConfig): ScanDraft => ({
     ? sc.watch_enumeration_sources
     : ['subfinder', 'assetfinder', 'chaos', 'findomain']),
   watchRowsRetentionDays: sc.watch_rows_retention_days || 30,
-  watchScopeEventsRetentionDays: sc.watch_scope_events_retention_days || 180,
   watchChangesRetentionDays: sc.watch_changes_retention_days || 180,
   watchNotifyHostCap: sc.watch_notify_host_cap || 20,
   watchFailLimit: sc.watch_fail_limit || 3,
@@ -195,7 +194,6 @@ export default function System() {
         watch_source_timeout_minutes: scanDraft.watchSourceTimeoutMinutes,
         watch_enumeration_sources: scanDraft.watchSources,
         watch_rows_retention_days: scanDraft.watchRowsRetentionDays,
-        watch_scope_events_retention_days: scanDraft.watchScopeEventsRetentionDays,
         watch_changes_retention_days: scanDraft.watchChangesRetentionDays,
         watch_notify_host_cap: scanDraft.watchNotifyHostCap,
         watch_fail_limit: scanDraft.watchFailLimit,
@@ -556,13 +554,6 @@ export default function System() {
                         onChange={e => setScanDraft(d => d && ({ ...d, watchRowsRetentionDays: parseInt(e.target.value, 10) || 30 }))}
                         className="input font-mono text-xs w-full mt-1" />
                       <p className="text-[10px] text-text-muted mt-1">Prunes raw watch rows. Landed scope and notifications survive.</p>
-                    </div>
-                    <div>
-                      <label className="text-xs font-medium">Scope history (days)</label>
-                      <input type="number" min={1} max={3650} value={scanDraft.watchScopeEventsRetentionDays}
-                        onChange={e => setScanDraft(d => d && ({ ...d, watchScopeEventsRetentionDays: parseInt(e.target.value, 10) || 180 }))}
-                        className="input font-mono text-xs w-full mt-1" />
-                      <p className="text-[10px] text-text-muted mt-1">How long the landed-scope audit trail is kept.</p>
                     </div>
                     <div>
                       <label htmlFor="watchChangesRetentionDays" className="text-xs font-medium">Watch changes history (days)</label>

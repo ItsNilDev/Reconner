@@ -3,12 +3,12 @@ import { useNavigate } from 'react-router-dom'
 import { bounty as bountyApi } from '../lib/api'
 import { Badge, Button, EmptyState, Input, Modal, Skeleton } from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
+import { ProgramHistory } from '../components/bounty/ProgramHistory'
 import { useAuthStore } from '../store/auth'
 import { useUIStore } from '../store/ui'
 import { cn, timeAgo } from '../lib/utils'
-import type { BountyAsset, BountyProgram, BountySyncState } from '../types'
+import type { BountyAsset, BountyProgram, BountySyncState, ProgramRevision } from '../types'
 import type { BountyFavorite, BountyProgramList, BulkCreateProjectResult } from '../lib/api'
-
 const policyLabel: Record<string, string> = { notify: 'Notify only', light_recon: 'Notify + light recon', full_scan: 'Notify + full scan' }
 
 // The backend bulk endpoint caps one request at 100 programs.
@@ -52,8 +52,11 @@ export default function BountyPrograms() {
   const [syncing, setSyncing] = useState(false)
   const [detail, setDetail] = useState<BountyProgram | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [detailTab, setDetailTab] = useState<'scope' | 'history'>('scope')
   const [assetSearch, setAssetSearch] = useState('')
+  const [historyRevisions, setHistoryRevisions] = useState<ProgramRevision[]>([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [paidOnly, setPaidOnly] = useState(false)
   const [assetLimit, setAssetLimit] = useState(100)
   const [projectName, setProjectName] = useState('')
@@ -120,7 +123,7 @@ export default function BountyPrograms() {
   useEffect(() => { setProgramSelected(new Set()) }, [page])
 
   const openProgram = async (p: BountyProgram) => {
-    setDetailLoading(true); setDetail(p); setAssetSearch(''); setPaidOnly(false); setAssetLimit(100); setSelected(new Set()); setProjectName(p.name)
+    setDetailLoading(true); setDetail(p); setDetailTab('scope'); setHistoryRevisions([]); setHistoryLoading(false); setAssetSearch(''); setPaidOnly(false); setAssetLimit(100); setSelected(new Set()); setProjectName(p.name)
     try {
       const full = await bountyApi.get(p.id); setDetail(full)
       setSelected(new Set((full.assets || []).filter(a => a.active && a.in_scope && a.eligible_submission).map(a => a.id)))
@@ -129,6 +132,17 @@ export default function BountyPrograms() {
     finally { setDetailLoading(false) }
   }
 
+  useEffect(() => {
+    if (!detail?.id || detailTab !== 'history') return
+    const progId = detail.id
+    let active = true
+    setHistoryLoading(true)
+    bountyApi.programHistory(progId)
+      .then(revs => { if (active) setHistoryRevisions(revs || []) })
+      .catch(e => { if (active) addToast('error', e instanceof Error ? e.message : 'Could not load program history') })
+      .finally(() => { if (active) setHistoryLoading(false) })
+    return () => { active = false }
+  }, [detail?.id, detailTab])
   const toggleProgramSelected = (id: string) => setProgramSelected(prev => {
     const next = new Set(prev)
     if (next.has(id)) next.delete(id)
@@ -465,50 +479,83 @@ export default function BountyPrograms() {
               </select>
             </div>}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">{[[detail.in_scope_count,'In scope'],[detail.asset_count,'All declared'],[detail.offers_bounties ? (detail.min_reward_cents > 0 ? `${money(detail.min_reward_cents,detail.currency)}–${money(detail.max_reward_cents,detail.currency)}` : money(detail.max_reward_cents,detail.currency)) : 'VDP','Reward range'],[detail.started_at ? timeAgo(detail.started_at) : '—','Started']].map(([v,l])=><div key={String(l)} className="rounded-lg bg-white/[.025] border border-white/[.06] p-3 text-center"><div className="text-sm font-semibold">{v}</div><div className="text-[10px] text-text-muted mt-0.5">{l}</div></div>)}</div>
-            <div className="rounded-xl border border-border overflow-hidden">
-              <div className="p-3 border-b border-border space-y-2">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><p className="text-xs font-semibold">Choose project assets <span className="text-text-muted font-normal">({selected.size} selected)</span></p><div className="flex items-center gap-3 text-[11px]"><label className="flex items-center gap-1.5"><input type="checkbox" checked={paidOnly} onChange={e=>setPaidOnly(e.target.checked)} className="accent-accent"/>Bounty-eligible only</label><button onClick={toggleVisible} className="text-accent">{visibleSelected ? 'Deselect visible' : 'Select visible'}</button></div></div>
-                <Input placeholder="Filter scope assets…" value={assetSearch} onChange={e=>setAssetSearch(e.target.value)} />
-              </div>
-              <div className="max-h-[35dvh] overflow-y-auto divide-y divide-white/[.05]">
-                {visibleAssets.map(a => <AssetRow key={a.id} asset={a} checked={selected.has(a.id)} onToggle={() => toggleAsset(a.id)} />)}
-                {visibleAssets.length === 0 && <p className="p-5 text-center text-xs text-text-muted">No submission-eligible assets match.</p>}
-                {visibleAssets.length < matchedAssets.length && <div className="p-3 text-center"><Button size="sm" variant="secondary" onClick={() => setAssetLimit(n => n + 100)}>Load 100 more · {matchedAssets.length - visibleAssets.length} remaining</Button></div>}
-              </div>
+            <div className="flex items-center gap-1.5 border-b border-border pb-2">
+              {([
+                ['scope', 'Scope'],
+                ['history', 'History'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setDetailTab(key)}
+                  className={cn(
+                    'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+                    detailTab === key
+                      ? 'bg-accent/15 text-accent'
+                      : 'text-text-muted hover:text-text-secondary hover:bg-white/[.04]',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1"><span className="text-[11px] text-text-muted">Project name</span><Input value={projectName} onChange={e=>setProjectName(e.target.value)} /></label>
-              <div className="space-y-1">
-                <span className="text-[11px] text-text-muted">Scan coverage</span>
-                <div className="flex gap-1.5">
-                  {(['deep','breadth'] as const).map(c => (
-                    <button key={c} onClick={()=>setCoverage(c)}
-                      className={cn('flex-1 text-xs px-2 py-2 rounded-lg border transition-colors', coverage === c
-                        ? 'border-accent/50 bg-accent/10 text-accent'
-                        : 'border-border text-text-muted hover:border-border-strong')}>
-                      {c === 'deep' ? 'Deep scan' : 'Breadth watch'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-            {coverage === 'breadth' ? (
-              <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">
-                <p className="font-medium text-accent">Passive discovery + HTTP probe, no brute force.</p>
-                <p className="mt-1">Watch rounds start now and repeat automatically. Network/IP assets are dropped; monitoring is off because the watch round is the monitoring.</p>
-                {skippedNonScannable > 0 && <p className="mt-1 text-severity-medium">{skippedNonScannable} selected network/IP/app-store asset(s) will be dropped.</p>}
+            {detailTab === 'history' ? (
+              <div className="space-y-4">
+                <ProgramHistory
+                  revisions={historyRevisions}
+                  loading={historyLoading}
+                  emptyMessage="No scope revisions recorded for this program yet."
+                />
+                <div className="flex justify-end"><Button variant="secondary" onClick={() => setDetail(null)}>Close</Button></div>
               </div>
             ) : (
-              <div className="space-y-1"><span className="text-[11px] text-text-muted">Scope monitoring</span><div className="h-9 flex items-center gap-3 rounded-lg border border-border bg-surface-alt px-3"><label className="flex items-center gap-1.5 text-xs"><input type="checkbox" checked={monitor} onChange={e=>setMonitor(e.target.checked)} className="accent-accent"/>Enabled</label>{monitor && <select value={monitorHours} onChange={e=>setMonitorHours(Number(e.target.value))} className="ml-auto bg-transparent text-xs text-text-primary">{[3,6,12,24,48,168].map(h=><option key={h} value={h} className="bg-surface-3">every {h<24?`${h}h`:`${h/24}d`}</option>)}</select>}</div></div>
+              <>
+                <div className="rounded-xl border border-border overflow-hidden">
+                  <div className="p-3 border-b border-border space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><p className="text-xs font-semibold">Choose project assets <span className="text-text-muted font-normal">({selected.size} selected)</span></p><div className="flex items-center gap-3 text-[11px]"><label className="flex items-center gap-1.5"><input type="checkbox" checked={paidOnly} onChange={e=>setPaidOnly(e.target.checked)} className="accent-accent"/>Bounty-eligible only</label><button onClick={toggleVisible} className="text-accent">{visibleSelected ? 'Deselect visible' : 'Select visible'}</button></div></div>
+                    <Input placeholder="Filter scope assets…" value={assetSearch} onChange={e=>setAssetSearch(e.target.value)} />
+                  </div>
+                  <div className="max-h-[35dvh] overflow-y-auto divide-y divide-white/[.05]">
+                    {visibleAssets.map(a => <AssetRow key={a.id} asset={a} checked={selected.has(a.id)} onToggle={() => toggleAsset(a.id)} />)}
+                    {visibleAssets.length === 0 && <p className="p-5 text-center text-xs text-text-muted">No submission-eligible assets match.</p>}
+                    {visibleAssets.length < matchedAssets.length && <div className="p-3 text-center"><Button size="sm" variant="secondary" onClick={() => setAssetLimit(n => n + 100)}>Load 100 more · {matchedAssets.length - visibleAssets.length} remaining</Button></div>}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1"><span className="text-[11px] text-text-muted">Project name</span><Input value={projectName} onChange={e=>setProjectName(e.target.value)} /></label>
+                  <div className="space-y-1">
+                    <span className="text-[11px] text-text-muted">Scan coverage</span>
+                    <div className="flex gap-1.5">
+                      {(['deep','breadth'] as const).map(c => (
+                        <button key={c} onClick={()=>setCoverage(c)}
+                          className={cn('flex-1 text-xs px-2 py-2 rounded-lg border transition-colors', coverage === c
+                            ? 'border-accent/50 bg-accent/10 text-accent'
+                            : 'border-border text-text-muted hover:border-border-strong')}>
+                          {c === 'deep' ? 'Deep scan' : 'Breadth watch'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                {coverage === 'breadth' ? (
+                  <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">
+                    <p className="font-medium text-accent">Passive discovery + HTTP probe, no brute force.</p>
+                    <p className="mt-1">Watch rounds start now and repeat automatically. Network/IP assets are dropped; monitoring is off because the watch round is the monitoring.</p>
+                    {skippedNonScannable > 0 && <p className="mt-1 text-severity-medium">{skippedNonScannable} selected network/IP/app-store asset(s) will be dropped.</p>}
+                  </div>
+                ) : (
+                  <div className="space-y-1"><span className="text-[11px] text-text-muted">Scope monitoring</span><div className="h-9 flex items-center gap-3 rounded-lg border border-border bg-surface-alt px-3"><label className="flex items-center gap-1.5 text-xs"><input type="checkbox" checked={monitor} onChange={e=>setMonitor(e.target.checked)} className="accent-accent"/>Enabled</label>{monitor && <select value={monitorHours} onChange={e=>setMonitorHours(Number(e.target.value))} className="ml-auto bg-transparent text-xs text-text-primary">{[3,6,12,24,48,168].map(h=><option key={h} value={h} className="bg-surface-3">every {h<24?`${h}h`:`${h/24}d`}</option>)}</select>}</div></div>
+                )}
+                {importResult && (
+                  <div className="rounded-lg border border-severity-low/30 bg-severity-low/[.07] p-3 text-[11px] text-severity-low">
+                    Imported <span className="font-semibold">{importResult.name}</span> · {importResult.assets} web asset{importResult.assets === 1 ? '' : 's'}
+                    {importResult.skipped > 0 ? ` · ${importResult.skipped} non-scannable asset(s) skipped` : ''}
+                  </div>
+                )}
+                <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">On breadth watch, new eligible web additions auto-approve into Assets. On deep scan, upstream additions require manual approval. Assets removed or made ineligible are suspended immediately and remain in history.</div>
+                <div className="flex justify-end gap-2"><Button variant="secondary" onClick={()=>setDetail(null)}>Cancel</Button><Button loading={creating} disabled={selected.size===0 || webAssetCount===0} onClick={createProject}>Create project</Button></div>
+              </>
             )}
-            {importResult && (
-              <div className="rounded-lg border border-severity-low/30 bg-severity-low/[.07] p-3 text-[11px] text-severity-low">
-                Imported <span className="font-semibold">{importResult.name}</span> · {importResult.assets} web asset{importResult.assets === 1 ? '' : 's'}
-                {importResult.skipped > 0 ? ` · ${importResult.skipped} non-scannable asset(s) skipped` : ''}
-              </div>
-            )}
-            <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">Upstream additions are never scanned automatically. Reconner creates a pending scope event for approval. Assets removed or made ineligible are suspended immediately and remain in history.</div>
-            <div className="flex justify-end gap-2"><Button variant="secondary" onClick={()=>setDetail(null)}>Cancel</Button><Button loading={creating} disabled={selected.size===0 || webAssetCount===0} onClick={createProject}>Create project</Button></div>
           </div>
         )}
       </Modal>

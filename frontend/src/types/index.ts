@@ -25,6 +25,7 @@ export interface Asset {
   source: string
   source_id: string
   approval_status: 'approved' | 'pending' | 'suspended'
+  initial_import?: boolean | number
   monitor_enabled: boolean
   metadata: string
   created_at: string
@@ -99,13 +100,50 @@ export interface BountyScopeEvent {
   target_id: string
   program_id: string
   program_asset_id: string
-  event_type: 'added' | 'removed' | 'modified'
+  event_type: 'added' | 'removed' | 'modified' | 'rule_added' | 'rule_removed'
   identifier: string
   old_json: string
   new_json: string
   status: 'pending' | 'approved' | 'rejected' | 'superseded'
   detected_at: string
   resolved_at: string | null
+}
+
+export interface ProgramDiffField {
+  field: string
+  before: string
+  after: string
+}
+
+export interface ProgramRevisionItem {
+  kind: 'added' | 'removed' | 'modified'
+  identifier: string
+  asset_type?: string
+  in_scope: boolean
+  eligible_submission: boolean
+  eligible_bounty: boolean
+  max_severity?: string
+  fields?: ProgramDiffField[]
+}
+
+export interface ProgramRevision {
+  id: string
+  program_id: string
+  program_name?: string
+  provider?: string
+  scope_hash: string
+  prev_scope_hash?: string
+  added_count: number
+  removed_count: number
+  modified_count: number
+  items: ProgramRevisionItem[]
+  recorded_at: string
+}
+
+export interface TargetBountyHistory {
+  revisions: ProgramRevision[]
+  events: BountyScopeEvent[]
+  has_linked_program: boolean
 }
 
 export interface ManagedExclusion {
@@ -327,7 +365,7 @@ export type ChangeCategory =
 export interface ChangeEntry {
   id: string
   // bounty holds program-scope rows written by the bounty feed (read-only).
-  source: 'monitor' | 'watch' | 'watch_scope' | 'notification' | 'bounty'
+  source: 'monitor' | 'watch' | 'notification' | 'bounty'
   target_id: string
   target_name: string
   task_id?: string

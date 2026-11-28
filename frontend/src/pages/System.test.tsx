@@ -30,7 +30,6 @@ const scanCfg = {
   watch_source_timeout_minutes: 5,
   watch_enumeration_sources: ['subfinder', 'assetfinder'],
   watch_rows_retention_days: 30,
-  watch_scope_events_retention_days: 180,
   watch_changes_retention_days: 180,
   watch_notify_host_cap: 20,
   watch_fail_limit: 3,

@@ -135,8 +135,6 @@ func (h *Handler) Router() http.Handler {
 	api.HandleFunc("/targets/{id}", h.requireAuth(h.handleDeleteTarget)).Methods("DELETE")
 	api.HandleFunc("/targets/bulk-delete", h.requireAuth(h.handleBulkDeleteTarget)).Methods("POST")
 	api.HandleFunc("/targets/bulk/coverage", h.requireAuth(h.handleBulkCoverage)).Methods("POST")
-	api.HandleFunc("/targets/{id}/watch-scope-events", h.requireAuth(h.handleWatchScopeEvents)).Methods("GET")
-	api.HandleFunc("/targets/{id}/watch-scope/promote", h.requireAuth(h.handlePromoteWatchScope)).Methods("POST")
 	api.HandleFunc("/targets/import", h.requireAuth(h.handleImportTargets)).Methods("POST")
 	api.HandleFunc("/targets/{id}/export", h.requireAuth(h.handleExportTarget)).Methods("GET")
 	api.HandleFunc("/targets/{id}/artifacts.zip", h.requireAuth(h.handleTargetArtifacts)).Methods("GET")
@@ -146,6 +144,10 @@ func (h *Handler) Router() http.Handler {
 	api.HandleFunc("/targets/{id}/assets/{aid}", h.requireAuth(h.handleUpdateAsset)).Methods("PATCH")
 	api.HandleFunc("/targets/{id}/assets/{aid}", h.requireAuth(h.handleDeleteAsset)).Methods("DELETE")
 	api.HandleFunc("/targets/{id}/assets/{aid}/scan", h.requireAuth(h.handleScanAsset)).Methods("POST")
+	// Granular out-of-scope mutations avoid the lost-update race of PUTting the
+	// whole exclude_scope list from a stale client snapshot.
+	api.HandleFunc("/targets/{id}/exclude-scope", h.requireAuth(h.handleAddTargetExclusion)).Methods("POST")
+	api.HandleFunc("/targets/{id}/exclude-scope", h.requireAuth(h.handleRemoveTargetExclusion)).Methods("DELETE")
 	api.HandleFunc("/targets/{id}/pause", h.requireAuth(h.handlePauseScan)).Methods("POST")
 	api.HandleFunc("/targets/{id}/resume", h.requireAuth(h.handleResumeScan)).Methods("POST")
 	api.HandleFunc("/targets/{id}/skip-phase", h.requireAuth(h.handleSkipPhase)).Methods("POST")
@@ -262,11 +264,13 @@ func (h *Handler) Router() http.Handler {
 	api.HandleFunc("/bounty/projects/bulk", h.requireAuth(h.handleBulkCreateProjectsFromPrograms)).Methods("POST")
 	api.HandleFunc("/bounty/status", h.requireAuth(h.handleBountySyncStatus)).Methods("GET")
 	api.HandleFunc("/bounty/sync", h.requireAdmin(h.handleSyncBountyCatalog)).Methods("POST")
+	api.HandleFunc("/bounty/programs/{programID}/history", h.requireAuth(h.handleBountyProgramHistory)).Methods("GET")
 	api.HandleFunc("/bounty/favorites", h.requireAuth(h.handleListBountyFavorites)).Methods("GET")
 	api.HandleFunc("/bounty/programs/{programID}/favorite", h.requireAuth(h.handleSetBountyFavorite)).Methods("POST")
 	api.HandleFunc("/bounty/programs/{programID}/favorite", h.requireAuth(h.handleRemoveBountyFavorite)).Methods("DELETE")
 	api.HandleFunc("/targets/{id}/bounty-events", h.requireAuth(h.handleListBountyEvents)).Methods("GET")
 	api.HandleFunc("/targets/{id}/bounty-events/{eventID}", h.requireAuth(h.handleResolveBountyEvent)).Methods("POST")
+	api.HandleFunc("/targets/{id}/bounty-history", h.requireAuth(h.handleTargetBountyHistory)).Methods("GET")
 
 	// SPA fallback
 	r.PathPrefix("/").HandlerFunc(h.serveSPA(frontendDir))

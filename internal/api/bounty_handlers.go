@@ -203,3 +203,72 @@ func (h *Handler) handleResolveBountyEvent(w http.ResponseWriter, r *http.Reques
 	}
 	h.writeSuccess(w, map[string]string{"status": req.Decision})
 }
+
+// historyPaging parses the shared limit/offset contract for both history APIs.
+func historyPaging(r *http.Request) (limit, offset int) {
+	limit, offset = 50, 0
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 100 {
+		limit = n
+	}
+	if n, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && n >= 0 {
+		offset = n
+	}
+	return limit, offset
+}
+
+func (h *Handler) handleBountyProgramHistory(w http.ResponseWriter, r *http.Request) {
+	programID := mux.Vars(r)["programID"]
+	// Programs are global, but their history is only visible to a caller who
+	// owns a project linked to the program (admins see all).
+	if uid, isAdmin := h.callerScope(r); !isAdmin {
+		var linked int
+		if err := h.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM project_programs pp
+			JOIN targets t ON t.id = pp.target_id WHERE pp.program_id = ? AND t.owner_id = ?`, programID, uid).Scan(&linked); err != nil {
+			h.writeError(w, http.StatusInternalServerError, "failed to authorize program history")
+			return
+		}
+		if linked == 0 {
+			h.writeError(w, http.StatusNotFound, "program not found")
+			return
+		}
+	}
+	limit, offset := historyPaging(r)
+	revisions, err := h.bounty.ListProgramHistory(r.Context(), programID, limit, offset)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to query program history")
+		return
+	}
+	if revisions == nil {
+		revisions = []bounty.ProgramRevision{}
+	}
+	h.writeSuccess(w, revisions)
+}
+
+func (h *Handler) handleTargetBountyHistory(w http.ResponseWriter, r *http.Request) {
+	targetID := mux.Vars(r)["id"]
+	// /targets/{id} routes are already owner-scoped by targetScopeMiddleware.
+	limit, offset := historyPaging(r)
+	revisions, hasLinked, err := h.bounty.ListTargetHistory(r.Context(), targetID, limit, offset)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to query target bounty history")
+		return
+	}
+	events, err := h.bounty.ListScopeEvents(r.Context(), targetID)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to query scope changes")
+		return
+	}
+	if revisions == nil {
+		revisions = []bounty.ProgramRevision{}
+	}
+	if events == nil {
+		events = []bounty.ScopeEvent{}
+	}
+	h.writeSuccess(w, map[string]any{
+		"revisions":          revisions,
+		"events":             events,
+		"has_linked_program": hasLinked,
+		"limit":              limit,
+		"offset":             offset,
+	})
+}

@@ -107,6 +107,38 @@ type SyncState struct {
 	FailureCount    int        `json:"failure_count"`
 }
 
+type ProgramDiffField struct {
+	Field  string `json:"field"`
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+type ProgramRevisionItem struct {
+	Kind               string             `json:"kind"` // "added" | "removed" | "modified"
+	Identifier         string             `json:"identifier"`
+	AssetType          string             `json:"asset_type,omitempty"`
+	InScope            bool               `json:"in_scope"`
+	EligibleSubmission bool               `json:"eligible_submission"`
+	EligibleBounty     bool               `json:"eligible_bounty"`
+	MaxSeverity        string             `json:"max_severity,omitempty"`
+	Fields             []ProgramDiffField `json:"fields,omitempty"`
+}
+
+type ProgramRevision struct {
+	ID             string                `json:"id"`
+	ProgramID      string                `json:"program_id"`
+	ProgramName    string                `json:"program_name,omitempty"`
+	Provider       string                `json:"provider,omitempty"`
+	ScopeHash      string                `json:"scope_hash"`
+	PrevScopeHash  string                `json:"prev_scope_hash,omitempty"`
+	AddedCount     int                   `json:"added_count"`
+	RemovedCount   int                   `json:"removed_count"`
+	ModifiedCount  int                   `json:"modified_count"`
+	DecisionSource string                `json:"decision_source,omitempty"`
+	Items          []ProgramRevisionItem `json:"items"`
+	RecordedAt     time.Time             `json:"recorded_at"`
+}
+
 // ScopeEventNotify is called after a NEW (not deduplicated) scope event is
 // recorded -- the hook a caller (the scheduler, which alone has websocket/
 // Telegram access; this package intentionally does not import either to
@@ -472,7 +504,7 @@ func (s *Service) upsertProgram(ctx context.Context, p *Program, raw any) error 
 		offers_bounties,open_scope,safe_harbor,asset_count,in_scope_count,wildcard_count,scope_rank,
 		min_reward_cents,max_reward_cents,currency,started_at,published_at,provider_updated_at,last_synced_at,
 		detail_synced_at,scope_hash,raw_json)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,'',?)
 		ON CONFLICT(provider,external_id) DO UPDATE SET handle=excluded.handle,name=excluded.name,url=excluded.url,
 		logo_url=CASE WHEN excluded.logo_url<>'' THEN excluded.logo_url ELSE bounty_programs.logo_url END,
 		description=CASE WHEN excluded.description<>'' THEN excluded.description ELSE bounty_programs.description END,
@@ -488,11 +520,10 @@ func (s *Service) upsertProgram(ctx context.Context, p *Program, raw any) error 
 		published_at=COALESCE(excluded.published_at,bounty_programs.published_at),
 		provider_updated_at=COALESCE(excluded.provider_updated_at,bounty_programs.provider_updated_at),
 		last_synced_at=CURRENT_TIMESTAMP,detail_synced_at=COALESCE(excluded.detail_synced_at,bounty_programs.detail_synced_at),
-		scope_hash=CASE WHEN excluded.scope_hash<>'' THEN excluded.scope_hash ELSE bounty_programs.scope_hash END,
 		raw_json=excluded.raw_json`,
 		p.ID, p.Provider, p.ExternalID, p.Handle, p.Name, p.URL, p.LogoURL, p.Description, p.Status, p.ProgramType, p.Industry,
 		boolInt(p.OffersBounties), boolInt(p.OpenScope), p.SafeHarbor, p.AssetCount, p.InScopeCount, p.WildcardCount, p.ScopeRank,
-		p.MinRewardCents, p.MaxRewardCents, p.Currency, p.StartedAt, p.PublishedAt, p.ProviderUpdatedAt, p.DetailSyncedAt, p.ScopeHash, string(rawJSON))
+		p.MinRewardCents, p.MaxRewardCents, p.Currency, p.StartedAt, p.PublishedAt, p.ProviderUpdatedAt, p.DetailSyncedAt, string(rawJSON))
 	return err
 }
 
@@ -516,9 +547,6 @@ func (s *Service) replaceAssets(ctx context.Context, p *Program) error {
 			return fmt.Errorf("program %s returned 0 assets (had %d active); refusing to wipe scope", p.ID, active)
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE bounty_program_assets SET active=0 WHERE program_id=?`, p.ID); err != nil {
-		return err
-	}
 	for i := range p.Assets {
 		a := &p.Assets[i]
 		a.ProgramID = p.ID
@@ -529,6 +557,84 @@ func (s *Service) replaceAssets(ctx context.Context, p *Program) error {
 		if a.RawHash == "" {
 			a.RawHash = hashJSON(a)
 		}
+	}
+	var prevScopeHash string
+	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(scope_hash,'') FROM bounty_programs WHERE id=?`, p.ID).Scan(&prevScopeHash); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if prevScopeHash != "" && prevScopeHash != p.ScopeHash {
+		oldRows, err := tx.QueryContext(ctx, `SELECT external_id,identifier,asset_type,in_scope,eligible_submission,eligible_bounty,max_severity,instruction
+			FROM bounty_program_assets WHERE program_id=? AND active=1`, p.ID)
+		if err != nil {
+			return err
+		}
+		var oldAssets []Asset
+		for oldRows.Next() {
+			var oa Asset
+			var inScope, submit, bounty int
+			if err := oldRows.Scan(&oa.ExternalID, &oa.Identifier, &oa.AssetType, &inScope, &submit, &bounty, &oa.MaxSeverity, &oa.Instruction); err != nil {
+				oldRows.Close()
+				return err
+			}
+			oa.Active = true
+			oa.InScope = inScope == 1
+			oa.EligibleSubmission = submit == 1
+			oa.EligibleBounty = bounty == 1
+			oldAssets = append(oldAssets, oa)
+		}
+		if err := oldRows.Err(); err != nil {
+			oldRows.Close()
+			return err
+		}
+		if err := oldRows.Close(); err != nil {
+			return err
+		}
+		items, addedCount, removedCount, modifiedCount := buildProgramScopeDiff(oldAssets, p.Assets)
+		if len(items) > 0 {
+			diffJSON, err := json.Marshal(items)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO bounty_program_revisions(
+				id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source)
+				VALUES(?,?,?,?,?,?,?,?,?)`,
+				uuid.New().String(), p.ID, p.ScopeHash, prevScopeHash, addedCount, removedCount, modifiedCount, string(diffJSON), "sync"); err != nil {
+				return err
+			}
+		}
+	} else if prevScopeHash == "" && len(p.Assets) > 0 {
+		// First successful sync of a program records a baseline revision so a
+		// freshly linked program has history instead of an empty timeline.
+		var existing int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_program_revisions WHERE program_id=? AND scope_hash=?`, p.ID, p.ScopeHash).Scan(&existing); err != nil {
+			return err
+		}
+		if existing == 0 {
+			items := make([]ProgramRevisionItem, 0, len(p.Assets))
+			for i := range p.Assets {
+				a := &p.Assets[i]
+				items = append(items, ProgramRevisionItem{
+					Kind: "added", Identifier: a.Identifier, AssetType: a.AssetType,
+					InScope: a.InScope, EligibleSubmission: a.EligibleSubmission, EligibleBounty: a.EligibleBounty,
+					MaxSeverity: a.MaxSeverity,
+				})
+			}
+			diffJSON, err := json.Marshal(items)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO bounty_program_revisions(
+				id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source)
+				VALUES(?,?,?,?,?,?,?,?,?)`, uuid.New().String(), p.ID, p.ScopeHash, "", len(items), 0, 0, string(diffJSON), "baseline"); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE bounty_program_assets SET active=0 WHERE program_id=?`, p.ID); err != nil {
+		return err
+	}
+	for i := range p.Assets {
+		a := &p.Assets[i]
 		reward, _ := json.Marshal(a.Reward)
 		metadata, _ := json.Marshal(a.Metadata)
 		_, err = tx.ExecContext(ctx, `INSERT INTO bounty_program_assets(
@@ -557,6 +663,166 @@ func (s *Service) replaceAssets(ctx context.Context, p *Program) error {
 		return err
 	}
 	return s.reconcileLinkedProjects(ctx, p.ID)
+}
+
+func isScopeActiveAsset(a *Asset) bool {
+	return a != nil && a.Active && a.InScope && a.EligibleSubmission
+}
+
+func buildProgramScopeDiff(oldAssets, newAssets []Asset) (items []ProgramRevisionItem, addedCount, removedCount, modifiedCount int) {
+	type assetPair struct {
+		old *Asset
+		cur *Asset
+	}
+	oldByExt := make(map[string]int, len(oldAssets))
+	for j := range oldAssets {
+		if ext := oldAssets[j].ExternalID; ext != "" {
+			if _, exists := oldByExt[ext]; !exists {
+				oldByExt[ext] = j
+			}
+		}
+	}
+	oldMatched := make([]bool, len(oldAssets))
+	newMatched := make([]bool, len(newAssets))
+	pairs := make([]assetPair, 0, len(oldAssets)+len(newAssets))
+
+	for i := range newAssets {
+		if ext := newAssets[i].ExternalID; ext != "" {
+			if j, ok := oldByExt[ext]; ok && !oldMatched[j] {
+				oldMatched[j] = true
+				newMatched[i] = true
+				pairs = append(pairs, assetPair{old: &oldAssets[j], cur: &newAssets[i]})
+			}
+		}
+	}
+
+	unmatchedOldByID := make(map[string][]int)
+	for j := range oldAssets {
+		if oldMatched[j] || !isScopeActiveAsset(&oldAssets[j]) {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(oldAssets[j].Identifier)); key != "" {
+			unmatchedOldByID[key] = append(unmatchedOldByID[key], j)
+		}
+	}
+	for j := range oldAssets {
+		if oldMatched[j] || isScopeActiveAsset(&oldAssets[j]) {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(oldAssets[j].Identifier)); key != "" {
+			unmatchedOldByID[key] = append(unmatchedOldByID[key], j)
+		}
+	}
+	for i := range newAssets {
+		if newMatched[i] {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(newAssets[i].Identifier))
+		if key == "" {
+			continue
+		}
+		if queue := unmatchedOldByID[key]; len(queue) > 0 {
+			j := queue[0]
+			unmatchedOldByID[key] = queue[1:]
+			oldMatched[j] = true
+			newMatched[i] = true
+			pairs = append(pairs, assetPair{old: &oldAssets[j], cur: &newAssets[i]})
+		}
+	}
+
+	for j := range oldAssets {
+		if !oldMatched[j] {
+			pairs = append(pairs, assetPair{old: &oldAssets[j]})
+		}
+	}
+	for i := range newAssets {
+		if !newMatched[i] {
+			pairs = append(pairs, assetPair{cur: &newAssets[i]})
+		}
+	}
+
+	for _, pair := range pairs {
+		oldActive := isScopeActiveAsset(pair.old)
+		curActive := isScopeActiveAsset(pair.cur)
+		switch {
+		case !oldActive && curActive:
+			addedCount++
+			items = append(items, ProgramRevisionItem{
+				Kind:               "added",
+				Identifier:         pair.cur.Identifier,
+				AssetType:          pair.cur.AssetType,
+				InScope:            pair.cur.InScope,
+				EligibleSubmission: pair.cur.EligibleSubmission,
+				EligibleBounty:     pair.cur.EligibleBounty,
+				MaxSeverity:        pair.cur.MaxSeverity,
+			})
+		case oldActive && !curActive:
+			removedCount++
+			items = append(items, ProgramRevisionItem{
+				Kind:               "removed",
+				Identifier:         pair.old.Identifier,
+				AssetType:          pair.old.AssetType,
+				InScope:            pair.old.InScope,
+				EligibleSubmission: pair.old.EligibleSubmission,
+				EligibleBounty:     pair.old.EligibleBounty,
+				MaxSeverity:        pair.old.MaxSeverity,
+			})
+		case oldActive && curActive:
+			var fields []ProgramDiffField
+			if pair.old.Identifier != pair.cur.Identifier {
+				fields = append(fields, ProgramDiffField{Field: "identifier", Before: pair.old.Identifier, After: pair.cur.Identifier})
+			}
+			if pair.old.AssetType != pair.cur.AssetType {
+				fields = append(fields, ProgramDiffField{Field: "asset_type", Before: pair.old.AssetType, After: pair.cur.AssetType})
+			}
+			if pair.old.EligibleBounty != pair.cur.EligibleBounty {
+				fields = append(fields, ProgramDiffField{Field: "eligible_bounty", Before: strconv.FormatBool(pair.old.EligibleBounty), After: strconv.FormatBool(pair.cur.EligibleBounty)})
+			}
+			if pair.old.MaxSeverity != pair.cur.MaxSeverity {
+				fields = append(fields, ProgramDiffField{Field: "max_severity", Before: pair.old.MaxSeverity, After: pair.cur.MaxSeverity})
+			}
+			if pair.old.Instruction != pair.cur.Instruction {
+				fields = append(fields, ProgramDiffField{Field: "instruction", Before: pair.old.Instruction, After: pair.cur.Instruction})
+			}
+			if len(fields) > 0 {
+				modifiedCount++
+				items = append(items, ProgramRevisionItem{
+					Kind:               "modified",
+					Identifier:         pair.cur.Identifier,
+					AssetType:          pair.cur.AssetType,
+					InScope:            pair.cur.InScope,
+					EligibleSubmission: pair.cur.EligibleSubmission,
+					EligibleBounty:     pair.cur.EligibleBounty,
+					MaxSeverity:        pair.cur.MaxSeverity,
+					Fields:             fields,
+				})
+			}
+		}
+	}
+
+	kindOrder := func(k string) int {
+		switch k {
+		case "added":
+			return 0
+		case "modified":
+			return 1
+		case "removed":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if ki, kj := kindOrder(items[i].Kind), kindOrder(items[j].Kind); ki != kj {
+			return ki < kj
+		}
+		li, lj := strings.ToLower(items[i].Identifier), strings.ToLower(items[j].Identifier)
+		if li != lj {
+			return li < lj
+		}
+		return items[i].Identifier < items[j].Identifier
+	})
+	return items, addedCount, removedCount, modifiedCount
 }
 
 func (s *Service) markMissingPrograms(ctx context.Context, provider string, seen map[string]bool) error {

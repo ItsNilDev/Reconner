@@ -1,22 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { targets as targetsApi, findings as findingsApi, tasks as tasksApi, bounty as bountyApi } from '../lib/api'
-import type { WatchScopeEvent } from '../lib/api'
 import { useUIStore } from '../store/ui'
 import { Badge, Button, Spinner, Empty, CopyButton, ErrorBoundary, SkeletonRows, Modal } from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ScanModal } from '../components/targets/ScanModal'
 import { EvidenceViewer } from '../components/targets/EvidenceViewer'
 import { LiveResults } from '../components/targets/LiveResults'
+import { ProgramHistory } from '../components/bounty/ProgramHistory'
 import { ws } from '../lib/websocket'
 import { timeAgo, timeUntil, statusCodeColor, truncate, cn } from '../lib/utils'
-import { scopeChangedFields, scopeReviewLabel } from '../components/changes/changesModel'
 import ChangeLog from '../components/changes/ChangeLog'
 import type {
   Target, Subdomain, HTTPService, JSFile, JSFinding, Parameter,
-  DirectoryFinding, AdminPanelFinding, BackupFinding, OpenRedirectFinding, NucleiFinding, VulnFinding, AttackPath, Task, IngramCamera, Asset, BountyScopeEvent, NetworkService
+  DirectoryFinding, AdminPanelFinding, BackupFinding, OpenRedirectFinding, NucleiFinding, VulnFinding, AttackPath, Task, IngramCamera, Asset, BountyScopeEvent, ProgramRevision, NetworkService
 } from '../types'
-
 const isScannableProjectAsset = (asset: Asset) =>
 	(asset.kind === 'web' && ['domain', 'wildcard', 'url', 'page', 'js', 'api'].includes(asset.asset_type || 'domain')) ||
 	(asset.kind === 'network' && ['ip', 'cidr'].includes(asset.asset_type || 'ip'))
@@ -27,6 +25,26 @@ const isRecentHost = (createdAt?: string): boolean => {
   if (!createdAt) return false
   const t = Date.parse(createdAt)
   return Number.isFinite(t) && Date.now() - t < 24 * 60 * 60 * 1000
+}
+
+const ASSET_NEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
+
+function parseTimestampMs(raw?: string | null): number {
+  if (!raw) return NaN
+  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z'
+  return new Date(normalized).getTime()
+}
+
+// An asset imported with the project's initial scope is a baseline row, never
+// "new" even if it was created seconds ago. Assets added later carry
+// initial_import=0 and badge for 30 days. Legacy rows default to baseline.
+function isNewAsset(asset: Asset): boolean {
+  if (asset.approval_status !== 'approved') return false
+  if (asset.initial_import) return false
+  const createdMs = parseTimestampMs(asset.created_at)
+  if (!Number.isFinite(createdMs)) return false
+  const age = Date.now() - createdMs
+  return age >= 0 && age <= ASSET_NEW_WINDOW_MS
 }
 
 // Projects created from the WP Scanner page carry this tag (see WPScanner.tsx) —
@@ -547,8 +565,12 @@ export default function TargetDetail() {
   const [newAsset, setNewAsset] = useState('')
   const [newAssetType, setNewAssetType] = useState('auto')
   const [assetBusy, setAssetBusy] = useState(false)
+  const [newExclusion, setNewExclusion] = useState('')
+  const [exclusionBusy, setExclusionBusy] = useState(false)
   const [scopeEvents, setScopeEvents] = useState<BountyScopeEvent[]>([])
-  const [scopeTab, setScopeTab] = useState<'pending' | 'approved' | 'rejected' | 'superseded'>('pending')
+  const [programNames, setProgramNames] = useState<Record<string, string>>({})
+  const [revisions, setRevisions] = useState<ProgramRevision[]>([])
+  const [hasLinkedProgram, setHasLinkedProgram] = useState(false)
   const [eventBusy, setEventBusy] = useState<string | null>(null)
   const [evidence, setEvidence] = useState<{ id: string; url: string; type: string } | null>(null)
   const [isScanning, setIsScanning] = useState(false)
@@ -558,9 +580,7 @@ export default function TargetDetail() {
   const [coverageDialogOpen, setCoverageDialogOpen] = useState(false)
   const [coverageChoice, setCoverageChoice] = useState<'deep' | 'breadth'>('breadth')
   const [coverageBusy, setCoverageBusy] = useState(false)
-  const [watchScopeEvents, setWatchScopeEvents] = useState<WatchScopeEvent[]>([])
   const [paths, setPaths] = useState<AttackPath[]>([])
-  const [programNames, setProgramNames] = useState<Record<string, string>>({})
   const [lastFailedTask, setLastFailedTask] = useState<Task | null>(null)
   const [resuming, setResuming] = useState(false)
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -584,6 +604,9 @@ export default function TargetDetail() {
   // instead would stall paging when newly inserted rows sort ahead of the
   // already loaded window and get deduplicated away.
   const serverOffsetRef = useRef(0)
+  // Guards out-of-scope refresh responses so a late reply cannot overwrite a
+  // different target after navigation or a newer mutation.
+  const exclusionSeqRef = useRef(0)
   const queryStateRef = useRef({
     tab,
     search: debouncedSearch,
@@ -645,11 +668,14 @@ export default function TargetDetail() {
     if (t && t.length < 60) setTab(t)
   }, [searchParams])
 
-  const loadScopeEvents = useCallback(() => {
+  const loadBountyHistory = useCallback(() => {
     if (!id) return
     const reqId = id
-    bountyApi.events(reqId).then(e => {
-      if (reqId === activeIdRef.current) setScopeEvents(e || [])
+    bountyApi.targetHistory(reqId).then(res => {
+      if (reqId !== activeIdRef.current) return
+      setRevisions(res?.revisions || [])
+      setScopeEvents(res?.events || [])
+      setHasLinkedProgram(Boolean(res?.has_linked_program))
     }).catch(() => {})
   }, [id])
 
@@ -664,7 +690,8 @@ export default function TargetDetail() {
     setTarget(null)
     setAssets([])
     setScopeEvents([])
-    setWatchScopeEvents([])
+    setRevisions([])
+    setHasLinkedProgram(false)
     setPaths([])
     setData([])
     setDataError('')
@@ -688,15 +715,14 @@ export default function TargetDetail() {
       if (seq === targetLoadSeqRef.current) setPaths(g.attack_paths || [])
     }).catch(() => {})
     loadAssets()
-    loadWatchScope()
-    loadScopeEvents()
+    loadBountyHistory()
     bountyApi.list().then(r => {
       if (seq !== targetLoadSeqRef.current) return
       const names: Record<string, string> = {}
       for (const prog of r.programs || []) names[prog.id] = prog.name
       setProgramNames(names)
     }).catch(() => {})
-  }, [id, loadScopeEvents, resetTabFilters])
+  }, [id, loadBountyHistory, resetTabFilters])
 
   const loadAssets = () => {
     if (!id) return
@@ -721,20 +747,19 @@ export default function TargetDetail() {
       await bountyApi.resolveEvent(id, event.id, decision)
       const nextStatus = decision === 'approve' ? 'approved' : 'rejected'
       setScopeEvents(prev => prev.map(e => e.id === event.id ? { ...e, status: nextStatus, resolved_at: new Date().toISOString() } : e))
-      if (nextStatus === 'approved') setScopeTab('approved')
-      if (nextStatus === 'rejected') setScopeTab('rejected')
       loadAssets()
-      loadScopeEvents()
-      loadWatchScope()
+      loadBountyHistory()
       targetsApi.get(id).then(setTarget).catch(() => {})
       addToast('success', decision === 'approve' ? 'Scope change approved' : 'Scope change dismissed')
     } catch (e) { addToast('error', e instanceof Error ? e.message : 'Could not resolve scope change') }
     finally { setEventBusy(null) }
   }
+
   const removeAsset = async (a: Asset) => {
     if (!id) return
     try { await targetsApi.deleteAsset(id, a.id); loadAssets() } catch { addToast('error', 'Failed to delete asset') }
   }
+
   const renameAsset = async (a: Asset) => {
     if (!id) return
     const name = window.prompt('Asset name', a.name || '')
@@ -832,12 +857,17 @@ export default function TargetDetail() {
   // scope events even when another tab is open (B16). The Changes tab itself is
   // owned by ChangeLog; it refreshes from its own feed events.
   useEffect(() => {
-    const onScope = () => {
-      loadScopeEvents()
-      loadWatchScope()
+    const onScope = (payload?: unknown) => {
+      const p = payload as { target_id?: string } | undefined
+      if (p?.target_id && p.target_id !== id) return
+      loadBountyHistory()
+      loadAssets()
+      // Program-managed deny rules live on the target, not in history; refresh
+      // it so the Out-of-scope card does not stay stale until a full page load.
+      refreshTargetAfterExclusion()
     }
     return ws.on('bounty_scope_change', onScope)
-  }, [id, loadScopeEvents])
+  }, [id, loadBountyHistory])
 
   // Detect scan start/finish
   useEffect(() => {
@@ -853,10 +883,8 @@ export default function TargetDetail() {
         if (ev.target_id !== id) return
         setIsScanning(false)
         refreshFromWS('finished')
-        // A breadth round can land or revoke Watch scope. Reload both scope
-        // views so the review card and the history agree after the round.
-        loadScopeEvents()
-        loadWatchScope()
+        loadBountyHistory()
+        loadAssets()
         targetsApi.get(id!).then(setTarget).catch(() => {})
       }),
       ws.on('task_cancelled', (p) => {
@@ -865,7 +893,7 @@ export default function TargetDetail() {
       }),
     ]
     return () => unsubs.forEach(u => u())
-  }, [id, tab, loadScopeEvents])
+  }, [id, tab, loadBountyHistory])
 
   const hasTabOverride = Boolean(searchParams.get('tab'))
   const loadedTargetId = target?.id
@@ -1363,7 +1391,6 @@ export default function TargetDetail() {
       addToast('success', toBreadth ? 'Project switched to breadth watch' : 'Project switched to deep scan')
       setCoverageDialogOpen(false)
       targetsApi.get(id).then(setTarget).catch(() => {})
-      if (toBreadth) loadWatchScope()
     } catch (e) {
       addToast('error', e instanceof Error ? e.message : 'Could not change coverage')
     } finally { setCoverageBusy(false) }
@@ -1381,30 +1408,66 @@ export default function TargetDetail() {
     }
   }
 
-  // Function declaration (hoisted): the mount effect at :586 calls this, so it
-  // must exist even on the first render that early-returns at the loading guard.
-  // A const arrow here stays in TDZ on that render -> "Cannot access before
-  // initialization" -> blank page for every target.
-  function loadWatchScope() {
-    if (!id) return
-    const reqId = id
-    targetsApi.watchScopeEvents(reqId).then(r => {
-      if (reqId === activeIdRef.current) setWatchScopeEvents(r.events || [])
-    }).catch(() => {})
+  const manualExclusions = (target.exclude_scope || '').split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean)
+  const managedExclusions = target.managed_exclusions || []
+  const exclusionPatterns = [...managedExclusions.map(r => r.pattern), ...manualExclusions]
+  // A disabled Scan control is better than an operator clicking through to a
+  // scan whose host the exclusion layer will silently drop.
+  const assetIsExcluded = (value: string) => {
+    const host = value.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#]/)[0]
+    return exclusionPatterns.some(raw => {
+      const p = raw.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#]/)[0]
+      if (!p) return false
+      if (p.startsWith('*.')) {
+        const suffix = p.slice(1)
+        return host === suffix.slice(1) || host.endsWith(suffix)
+      }
+      return host === p || host.endsWith('.' + p)
+    })
   }
 
-  const promoteWatchHosts = async (values: string[]) => {
-    if (!id || values.length === 0) return
+  const refreshTargetAfterExclusion = () => {
+    if (!id) return
+    const seq = ++exclusionSeqRef.current
+    targetsApi.get(id)
+      .then(next => {
+        if (seq === exclusionSeqRef.current && id === activeIdRef.current) setTarget(next)
+      })
+      .catch(() => {})
+  }
+
+  const addExclusion = async () => {
+    const pattern = newExclusion.trim()
+    if (!pattern || !id) return
+    setExclusionBusy(true)
     try {
-      const res = await targetsApi.promoteWatchScope(id, values)
-      addToast('success', `${res.promoted} host${res.promoted === 1 ? '' : 's'} promoted to deep seed`)
-      loadAssets()
-      loadWatchScope()
+      const res = await targetsApi.addExclusion(id, pattern)
+      setNewExclusion('')
+      setTarget(prev => prev ? { ...prev, exclude_scope: res.exclude_scope } : prev)
+      refreshTargetAfterExclusion()
+      addToast('success', res.changed ? 'Out-of-scope pattern added' : 'Pattern was already excluded')
     } catch (e) {
-      addToast('error', e instanceof Error ? e.message : 'Could not promote hosts')
+      addToast('error', e instanceof Error ? e.message : 'Failed to update out-of-scope rules')
+    } finally {
+      setExclusionBusy(false)
     }
   }
 
+  const removeExclusion = async (index: number) => {
+    const pattern = manualExclusions[index]
+    if (!pattern || !id) return
+    setExclusionBusy(true)
+    try {
+      const res = await targetsApi.removeExclusion(id, pattern)
+      setTarget(prev => prev ? { ...prev, exclude_scope: res.exclude_scope } : prev)
+      refreshTargetAfterExclusion()
+      addToast('success', res.changed ? 'Out-of-scope pattern removed' : 'Pattern was already removed')
+    } catch (e) {
+      addToast('error', e instanceof Error ? e.message : 'Failed to remove out-of-scope rule')
+    } finally {
+      setExclusionBusy(false)
+    }
+  }
   const saveCatchall = async (value: 'inherit' | 'on' | 'off') => {
     if (!id) return
     setCatchallSaving(true)
@@ -1497,55 +1560,6 @@ export default function TargetDetail() {
         </dl>
       </section>
 
-	  {scopeEvents.length > 0 && (
-		<div className="card border-severity-medium/30 overflow-hidden">
-		  <div className="px-4 py-3 border-b border-border bg-severity-medium/[.06]">
-			<div className="flex flex-wrap items-center justify-between gap-3">
-			  <div>
-				<p className="text-sm font-semibold">Program scope changes</p>
-				<p className="mt-0.5 text-[11px] text-text-muted">Decisions are saved. Dismissed changes stay in history and can be approved later.</p>
-			  </div>
-			  <div className="flex gap-1">
-				{(['pending','approved','rejected','superseded'] as const).map(tab => {
-				  const count = scopeEvents.filter(e => e.status === tab).length
-				  return (
-					<button key={tab} onClick={() => setScopeTab(tab)}
-					  className={cn('px-2.5 py-1 rounded text-[11px] capitalize', scopeTab === tab ? 'bg-white/10 text-text-primary' : 'text-text-muted hover:text-text-primary')}>
-					  {tab} <span className="opacity-60">{count}</span>
-					</button>
-				  )
-				})}
-			  </div>
-			</div>
-		  </div>
-		  <div className="divide-y divide-white/[.05]">
-			{scopeEvents.filter(e => e.status === scopeTab).map(e => (
-			  <div key={e.id} className="flex flex-col sm:flex-row sm:items-center gap-3 px-4 py-3">
-				<div className="min-w-0 flex-1">
-				  <div className="flex items-center gap-2"><Badge variant={e.event_type === 'removed' ? 'critical' : e.event_type === 'added' ? 'low' : 'medium'}>{e.event_type}</Badge><code className="text-[11px] break-all">{e.identifier}</code></div>
-				  <p className="mt-1 text-[10px] text-text-muted">
-					{programNames[e.program_id] || e.program_id || 'Program'} · {scopeReviewLabel(e.status)}
-					{' · '}Detected {timeAgo(e.detected_at)}{e.resolved_at ? ` · Resolved ${timeAgo(e.resolved_at)}` : ''}
-				  </p>
-				  {scopeChangedFields(e.old_json, e.new_json).slice(0, 4).map(f => (
-					<p key={f.field} className="mt-0.5 text-[10px] text-text-muted">{f.field}: {f.before} → {f.after}</p>
-				  ))}
-				</div>
-				<div className="flex gap-2 self-end sm:self-auto">
-				  {e.status === 'pending' && <Button size="sm" variant="ghost" disabled={eventBusy === e.id} onClick={() => resolveScopeEvent(e,'reject')}>Dismiss</Button>}
-				  {e.status === 'pending' && <Button size="sm" loading={eventBusy === e.id} onClick={() => resolveScopeEvent(e,'approve')}>{e.event_type === 'removed' ? 'Keep suspended' : 'Approve asset'}</Button>}
-				  {e.status === 'rejected' && <Button size="sm" loading={eventBusy === e.id} onClick={() => resolveScopeEvent(e,'approve')}>Approve now</Button>}
-				  {e.status === 'approved' && <span className="badge-low">Approved</span>}
-				</div>
-			  </div>
-			))}
-			{scopeEvents.filter(e => e.status === scopeTab).length === 0 && (
-			  <p className="px-4 py-6 text-center text-xs text-text-muted">No {scopeTab} scope changes.</p>
-			)}
-		  </div>
-		</div>
-	  )}
-
       {target.watch_only && target.watch_paused && (target.watch_fail_count || 0) > 0 && (
         <div className="px-4 py-2.5 rounded-lg bg-severity-medium/10 border border-severity-medium/30 text-xs text-severity-medium flex items-center gap-3">
           <span className="font-semibold">Watch auto-paused after {target.watch_fail_count} failed round(s)</span>
@@ -1593,13 +1607,14 @@ export default function TargetDetail() {
 				<span className={cn('text-[9px] px-1.5 py-0.5 rounded font-semibold uppercase shrink-0',
                   a.kind === 'network' ? 'bg-series-3/15 text-series-3' : a.kind === 'mixed' ? 'bg-severity-low/15 text-severity-low' : 'bg-accent-muted text-accent-hover')}>{a.kind}</span>
 				<span className="text-[9px] px-1.5 py-0.5 rounded bg-white/[.05] text-text-muted uppercase shrink-0">{a.asset_type || 'domain'}</span>
+				{isNewAsset(a) && <Badge variant="low">NEW</Badge>}
 				{a.approval_status !== 'approved' && <Badge variant={a.approval_status === 'suspended' ? 'critical' : 'medium'}>{a.approval_status}</Badge>}
                 <div className="min-w-0 flex-1">
                   {a.name && <p className="text-xs font-medium truncate">{a.name}</p>}
                   <p className="text-[11px] font-mono text-text-secondary truncate" title={a.value}>{a.value}</p>
                 </div>
-                <Button size="sm" variant="primary" disabled={a.approval_status !== 'approved' || !isScannableProjectAsset(a)}
-					title={!isScannableProjectAsset(a) ? 'Reference-only asset type' : undefined} onClick={() => setScanAsset(a)}>Scan</Button>
+                <Button size="sm" variant="primary" disabled={a.approval_status !== 'approved' || !isScannableProjectAsset(a) || assetIsExcluded(a.value)}
+					title={assetIsExcluded(a.value) ? 'Excluded by an out-of-scope rule' : !isScannableProjectAsset(a) ? 'Reference-only asset type' : undefined} onClick={() => setScanAsset(a)}>Scan</Button>
                 <button onClick={() => renameAsset(a)} title="Rename" className="p-1 rounded text-text-muted hover:text-accent hover:bg-accent/10">
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
                 </button>
@@ -1611,6 +1626,81 @@ export default function TargetDetail() {
           </div>
         )}
       </div>
+
+      {/* Out-of-scope — program-managed deny rules (read-only) and manual exclusions. */}
+      <div className="card p-4">
+        <div className="flex items-center justify-between mb-3">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+            Out-of-scope <span className="normal-case text-text-muted/70">— excluded from discovery and scanning</span>
+          </p>
+          <span className="text-[10px] text-text-muted">
+            {new Set(exclusionPatterns.map(p => p.toLowerCase())).size}
+          </span>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2 mb-3">
+          <input
+            value={newExclusion}
+            onChange={e => setNewExclusion(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') addExclusion() }}
+            placeholder="exclude host, *.wildcard, IP, CIDR, or URL pattern"
+            aria-label="Out-of-scope pattern"
+            className="flex-1 bg-surface-alt border border-border rounded px-2 py-1.5 text-xs font-mono"
+          />
+          <Button size="sm" variant="secondary" loading={exclusionBusy} onClick={addExclusion}>Add</Button>
+        </div>
+        {managedExclusions.length === 0 && manualExclusions.length === 0 ? (
+          <p className="text-xs text-text-muted py-2">No out-of-scope rules configured.</p>
+        ) : (
+          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+            {managedExclusions.map((rule, idx) => (
+              <div key={`prog:${rule.program_id}:${rule.pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
+                <Badge variant="info">{programNames[rule.program_id] || 'Program'}</Badge>
+                <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{rule.pattern}</code>
+              </div>
+            ))}
+            {manualExclusions.map((pattern, idx) => (
+              <div key={`manual:${pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
+                <Badge variant="neutral">Manual</Badge>
+                <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{pattern}</code>
+                <button
+                  type="button"
+                  disabled={exclusionBusy}
+                  onClick={() => removeExclusion(idx)}
+                  title="Delete"
+                  aria-label={`Remove out-of-scope ${pattern}`}
+                  className="p-1 rounded text-text-muted hover:text-severity-critical hover:bg-severity-critical/10 disabled:opacity-50"
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {(hasLinkedProgram || revisions.length > 0 || scopeEvents.length > 0) && (
+        <div className="card p-4">
+          <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                Program history
+              </p>
+              <p className="mt-0.5 text-[10px] text-text-muted">
+                Chronological upstream scope revisions and review decisions.
+              </p>
+            </div>
+            <Button size="sm" variant="ghost" onClick={loadBountyHistory}>Refresh</Button>
+          </div>
+          <ProgramHistory
+            revisions={revisions}
+            events={scopeEvents}
+            programNames={programNames}
+            watchOnly={Boolean(target.watch_only)}
+            eventBusy={eventBusy}
+            onResolveEvent={resolveScopeEvent}
+          />
+        </div>
+      )}
 
       <div className={cn('space-y-5', isNetwork && 'order-2')}>
       {/* Scan coverage: deep pipeline or breadth watch rounds */}
@@ -1657,7 +1747,7 @@ export default function TargetDetail() {
         )}
         <p className="w-full text-[11px] text-text-muted mt-1">
           {target.watch_only
-            ? 'Breadth watch runs passive discovery plus one HTTP probe per host, in chained rounds. No brute force, no crawling, no active checks. New bounty-eligible hosts land as scope automatically.'
+            ? 'Breadth watch runs passive discovery plus one HTTP probe per host, in chained rounds. No brute force, no crawling, no active checks.'
             : 'Deep scan runs the full pipeline: discovery, HTTP probing, JavaScript analysis, crawling, active checks and verification.'}
         </p>
       </div>
@@ -1708,59 +1798,15 @@ export default function TargetDetail() {
         )}
         {target.watch_only && (
           <p className="w-full text-[11px] text-text-muted mt-1">
-            Breadth watch rounds monitor this project. Each round re-enumerates one asset root and lands new bounty-eligible hosts into scope. No deep monitor task runs for breadth projects.
+            Breadth watch rounds monitor this project. Each round re-enumerates one asset root. No deep monitor task runs for breadth projects.
           </p>
         )}
         {target.monitor_enabled && !target.watch_only && (
           <p className="w-full text-[11px] text-text-muted mt-1">
-            Each cycle re-enumerates subdomains, re-probes hosts, and runs takeover + backup/config-file discovery.
             If a new subdomain/asset or change is found, you're notified and <b>nuclei + backup discovery</b> auto-run over the new surface.
           </p>
         )}
       </div>
-
-      {/* Watch scope: hosts landed by breadth rounds from bounty-eligible scope.
-          Kept visible after a flip to Deep so the audit trail stays inspectable. */}
-      {(target.watch_only || watchScopeEvents.length > 0) && (
-        <div className="card p-4">
-          <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
-            <div>
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">Watch scope</p>
-              <p className="mt-0.5 text-[10px] text-text-muted">Bounty-eligible hosts landed automatically by breadth watch rounds.</p>
-            </div>
-            <Button size="sm" variant="ghost" onClick={loadWatchScope}>Refresh</Button>
-          </div>
-          {watchScopeEvents.length === 0 ? (
-            <p className="text-xs text-text-muted py-2">No hosts landed yet. Eligible hosts appear after a watch round finds them alive.</p>
-          ) : (
-            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-              {watchScopeEvents.map(ev => {
-                const label = ev.event_type === 'landed' ? 'Landed'
-                  : ev.event_type === 're_eligible' ? 'Re-eligible'
-                  : ev.event_type === 'out_of_scope' ? 'Out of scope' : ev.event_type
-                const variant = ev.event_type === 'landed' ? 'low'
-                  : ev.event_type === 're_eligible' ? 'info' : 'critical'
-                const promoted = assets.some(a =>
-                  ((!!ev.asset_id && a.id === ev.asset_id) || a.value.toLowerCase() === ev.identifier.toLowerCase()) &&
-                  a.asset_type === 'url')
-                return (
-                  <div key={ev.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05] flex-wrap">
-                    <Badge variant={variant}>{label}</Badge>
-                    <code className="text-[11px] font-mono text-text-primary min-w-0 flex-1 break-all">{ev.identifier}</code>
-                    <span className="text-[10px] text-text-muted">{timeAgo(ev.detected_at)}</span>
-                    {promoted
-                      ? <span className="badge-low">Promoted</span>
-                      : <Button size="sm" variant="ghost" disabled={ev.event_type === 'out_of_scope'}
-                          onClick={() => promoteWatchHosts([ev.identifier].map(v => v.toLowerCase()))}>
-                          Promote to Deep seed
-                        </Button>}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
 
       {/* HTTP catch-all detection override */}
       <div className="card p-4 flex flex-wrap items-center gap-4">
@@ -2529,20 +2575,20 @@ export default function TargetDetail() {
               <input type="radio" name="detail-coverage" checked={coverageChoice === 'breadth'} onChange={() => setCoverageChoice('breadth')} className="accent-accent mt-0.5" />
               <span>
                 <span className="text-sm font-semibold">Breadth watch</span>
-                <span className="block text-xs text-text-muted">Passive discovery + HTTP probe only, chained rounds, no brute force. New bounty-eligible hosts land as scope. Monitoring is turned off; network assets are ignored and the flip is refused if any are present.</span>
+                <span className="block text-xs text-text-muted">Passive discovery + HTTP probe only, chained rounds, no brute force. Monitoring is turned off; network assets are ignored and the flip is refused if any are present.</span>
               </span>
             </label>
             <label className="flex items-start gap-2 cursor-pointer">
               <input type="radio" name="detail-coverage" checked={coverageChoice === 'deep'} onChange={() => setCoverageChoice('deep')} className="accent-accent mt-0.5" />
               <span>
                 <span className="text-sm font-semibold">Deep scan</span>
-                <span className="block text-xs text-text-muted">The full pipeline runs on the next scan. Auto-landed hosts remain as scope. Monitoring stays off until you turn it back on.</span>
+                <span className="block text-xs text-text-muted">The full pipeline runs on the next scan. Monitoring stays off until you turn it back on.</span>
               </span>
             </label>
           </div>
           {coverageChoice === 'breadth' && !assets.some(a => (a.source || '').startsWith('bounty:')) && (
             <div className="rounded-lg border border-severity-medium/30 bg-severity-medium/5 p-3 text-[11px] text-text-secondary">
-              This project has no linked bounty program. Watch rounds will discover hosts, but no scope can land and nothing will be notified. Link a program first for automatic landing.
+              This project has no linked bounty program. Watch rounds will discover hosts without automatic program scope sync. Link a program first to track upstream scope changes.
             </div>
           )}
           <div className="flex justify-end gap-2 pt-2 border-t border-border">

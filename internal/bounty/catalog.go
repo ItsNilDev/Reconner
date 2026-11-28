@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	assetutil "github.com/recon-platform/internal/assets"
+	"github.com/recon-platform/internal/scanner"
 )
 
 type ListOptions struct {
@@ -622,6 +624,138 @@ func (s *Service) ListScopeEvents(ctx context.Context, targetID string) ([]Scope
 	return out, rows.Err()
 }
 
+// historyPaging clamps optional [limit, offset] arguments for both history
+// endpoints so no caller can request an unbounded result set.
+func historyPaging(paging []int) (limit, offset int) {
+	const maxLimit = 100
+	const defaultLimit = 50
+	limit = defaultLimit
+	if len(paging) > 0 && paging[0] > 0 && paging[0] <= maxLimit {
+		limit = paging[0]
+	}
+	if len(paging) > 1 && paging[1] >= 0 {
+		offset = paging[1]
+	}
+	return limit, offset
+}
+
+func (s *Service) ListProgramHistory(ctx context.Context, programID string, paging ...int) ([]ProgramRevision, error) {
+	limit, offset := historyPaging(paging)
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.program_id,COALESCE(p.name,''),COALESCE(p.provider,''),
+		r.scope_hash,COALESCE(r.prev_scope_hash,''),r.added_count,r.removed_count,r.modified_count,
+		COALESCE(r.decision_source,'sync'),COALESCE(r.diff_json,'[]'),r.recorded_at
+		FROM bounty_program_revisions r
+		LEFT JOIN bounty_programs p ON p.id=r.program_id
+		WHERE r.program_id=?
+		ORDER BY r.recorded_at DESC, r.rowid DESC
+		LIMIT ? OFFSET ?`, programID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProgramRevisions(rows)
+}
+
+func (s *Service) ListTargetHistory(ctx context.Context, targetID string, paging ...int) ([]ProgramRevision, bool, error) {
+	var linkedCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_programs WHERE target_id=?`, targetID).Scan(&linkedCount); err != nil {
+		return nil, false, err
+	}
+	hasLinked := linkedCount > 0
+	if !hasLinked {
+		return []ProgramRevision{}, false, nil
+	}
+	limit, offset := historyPaging(paging)
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.program_id,COALESCE(p.name,''),COALESCE(p.provider,''),
+		r.scope_hash,COALESCE(r.prev_scope_hash,''),r.added_count,r.removed_count,r.modified_count,
+		COALESCE(r.decision_source,'sync'),COALESCE(r.diff_json,'[]'),r.recorded_at
+		FROM bounty_program_revisions r
+		JOIN project_programs pp ON pp.program_id=r.program_id
+		LEFT JOIN bounty_programs p ON p.id=r.program_id
+		WHERE pp.target_id=?
+		ORDER BY r.recorded_at DESC, r.rowid DESC
+		LIMIT ? OFFSET ?`, targetID, limit, offset)
+	if err != nil {
+		return nil, hasLinked, err
+	}
+	defer rows.Close()
+	revs, err := scanProgramRevisions(rows)
+	return revs, hasLinked, err
+}
+
+func scanProgramRevisions(rows *sql.Rows) ([]ProgramRevision, error) {
+	out := []ProgramRevision{}
+	for rows.Next() {
+		var rev ProgramRevision
+		var diffJSON string
+		var recorded sql.NullTime
+		if err := rows.Scan(&rev.ID, &rev.ProgramID, &rev.ProgramName, &rev.Provider,
+			&rev.ScopeHash, &rev.PrevScopeHash, &rev.AddedCount, &rev.RemovedCount, &rev.ModifiedCount,
+			&rev.DecisionSource, &diffJSON, &recorded); err != nil {
+			return nil, err
+		}
+		if recorded.Valid {
+			rev.RecordedAt = recorded.Time
+		}
+		_ = json.Unmarshal([]byte(diffJSON), &rev.Items)
+		if rev.Items == nil {
+			rev.Items = []ProgramRevisionItem{}
+		}
+		out = append(out, rev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) RecordAssetDeletionDecision(ctx context.Context, targetID, programAssetID string) error {
+	if strings.TrimSpace(targetID) == "" || strings.TrimSpace(programAssetID) == "" {
+		return nil
+	}
+	var a Asset
+	var wildcard, inScope, submission, bounty, active int
+	var rewardJSON, metadataJSON string
+	var created, updated sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT b.id,b.program_id,b.external_id,b.identifier,b.asset_type,b.category,
+		b.is_wildcard,b.in_scope,b.eligible_submission,b.eligible_bounty,b.max_severity,b.instruction,
+		b.reward_json,b.metadata,b.active,b.provider_created_at,b.provider_updated_at,b.raw_hash
+		FROM bounty_program_assets b
+		JOIN bounty_programs p ON p.id=b.program_id
+		WHERE b.id=?`, programAssetID).Scan(
+		&a.ID, &a.ProgramID, &a.ExternalID, &a.Identifier, &a.AssetType, &a.Category,
+		&wildcard, &inScope, &submission, &bounty, &a.MaxSeverity, &a.Instruction,
+		&rewardJSON, &metadataJSON, &active, &created, &updated, &a.RawHash,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	a.IsWildcard = wildcard == 1
+	a.InScope = inScope == 1
+	a.EligibleSubmission = submission == 1
+	a.EligibleBounty = bounty == 1
+	a.Active = active == 1
+	if created.Valid {
+		a.ProviderCreatedAt = &created.Time
+	}
+	if updated.Valid {
+		a.ProviderUpdatedAt = &updated.Time
+	}
+	_ = json.Unmarshal([]byte(rewardJSON), &a.Reward)
+	_ = json.Unmarshal([]byte(metadataJSON), &a.Metadata)
+
+	// Reject memory is keyed to the identifier, not to the upstream snapshot: a
+	// harmless metadata edit must never resurrect an asset the operator deleted.
+	fingerprint := scopeDecisionKey(a.Identifier)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO bounty_scope_decisions
+		(id,target_id,program_id,program_asset_id,event_type,identifier,fingerprint,decision,resolved_event_id)
+		VALUES(?,?,?,?,'added',?,?,'reject','')
+		ON CONFLICT(target_id,program_id,program_asset_id,event_type,fingerprint)
+		DO UPDATE SET decision='reject',resolved_event_id='',decided_at=CURRENT_TIMESTAMP`,
+		uuid.New().String(), targetID, a.ProgramID, a.ID, a.Identifier, fingerprint)
+	return err
+}
+
 func (s *Service) reconcileLinkedProjects(ctx context.Context, programID string) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT target_id FROM project_programs WHERE program_id=? AND auto_sync=1`, programID)
 	if err != nil {
@@ -657,6 +791,76 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 	if err != nil {
 		return err
 	}
+	var watchOnly int
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(watch_only,0) FROM targets WHERE id=?`, targetID).Scan(&watchOnly)
+
+	// Refresh this program's typed deny rules in target_exclusions before
+	// evaluating breadth auto-approvals so newly added/removed rules apply
+	// immediately. Only rows owned by (target_id, source='bounty', program_id)
+	// are reconciled; manual rules and other programs' rules stay untouched.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	prevRows, err := tx.QueryContext(ctx, `SELECT pattern FROM target_exclusions WHERE target_id=? AND source='bounty' AND program_id=?`, targetID, programID)
+	if err != nil {
+		return err
+	}
+	previousRules := map[string]struct{}{}
+	for prevRows.Next() {
+		var pattern string
+		if err := prevRows.Scan(&pattern); err != nil {
+			prevRows.Close()
+			return err
+		}
+		previousRules[pattern] = struct{}{}
+	}
+	if err := prevRows.Err(); err != nil {
+		prevRows.Close()
+		return err
+	}
+	prevRows.Close()
+
+	newDenyRules := programDenyRules(p)
+	currentRules := make(map[string]struct{}, len(newDenyRules))
+	for _, pattern := range newDenyRules {
+		currentRules[pattern] = struct{}{}
+	}
+	for pattern := range previousRules {
+		if _, ok := currentRules[pattern]; !ok {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM target_exclusions WHERE target_id=? AND source='bounty' AND program_id=? AND pattern=?`, targetID, programID, pattern); err != nil {
+				return err
+			}
+		}
+	}
+	for _, pattern := range newDenyRules {
+		if _, ok := previousRules[pattern]; !ok {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO target_exclusions (id,target_id,source,program_id,pattern) VALUES (?,?,'bounty',?,?)`, uuid.New().String(), targetID, programID, pattern); err != nil {
+				return err
+			}
+		}
+	}
+	// Commit the deny snapshot before asset writes and createRuleEvent so we
+	// don't hold a SQLite write lock across s.db calls.
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	var excl scanner.ExclusionSet
+	if watchOnly == 1 {
+		excl, err = scanner.LoadExclusionsE(ctx, s.db, targetID)
+		if err != nil {
+			return err
+		}
+	}
+	// Only static pattern/CIDR matching against the identifier is used here.
+	// ExcludesDestination performs a blocking DNS lookup and fails closed on
+	// resolution errors, which silently hid legitimate assets from review.
+	isExcluded := func(a Asset) bool {
+		return excl.Excludes(scanner.URLHost(a.Identifier))
+	}
+
 	// JSON keeps the old state in the same bounty.Asset shape as new_json, so
 	// reviewers see one consistent diff structure for modified events.
 	existing := map[string]struct{ ID, Value, Status, Raw, JSON string }{}
@@ -709,20 +913,64 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 		if !assetutil.IsTrackableScopeAsset(a.AssetType, a.Identifier) {
 			continue
 		}
+		// Operator dismissals are durable and identifier-keyed: they apply to
+		// additions, modifications and suspended reactivations on both tiers.
+		if s.hasRejectDecision(ctx, targetID, p.ID, a.Identifier) {
+			continue
+		}
 		if a.Active && a.InScope && a.EligibleSubmission {
 			current[a.ID] = a
-			if old, ok := existing[a.ID]; !ok {
+			old, ok := existing[a.ID]
+			if watchOnly == 1 {
+				if !ok || old.Status == "suspended" {
+					isSuspended := ok && old.Status == "suspended"
+					newJSON := mustJSON(a)
+					fingerprint := scopeEventFingerprintWithHash("added", a.Identifier, "{}", newJSON, a.RawHash)
+					if managedAssetKind(a) != "web" {
+						if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "added", a.Identifier, "{}", newJSON, a.RawHash) {
+							added++
+						}
+						continue
+					}
+					if isExcluded(a) {
+						// Excluded hosts are still proposed for operator review;
+						// they are simply never auto-approved into Assets.
+						if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "added", a.Identifier, "{}", newJSON, a.RawHash) {
+							added++
+						}
+						continue
+					}
+					if err := s.autoApproveBreadthAddition(ctx, targetID, p, a, newJSON, fingerprint, isSuspended); err != nil {
+						return err
+					}
+					added++
+				} else if old.Raw != "" && old.Raw != a.RawHash {
+					if managedAssetKind(a) != "web" {
+						if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "modified", a.Identifier, old.JSON, mustJSON(a), a.RawHash) {
+							modified++
+						}
+						continue
+					}
+					if isExcluded(a) {
+						if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "modified", a.Identifier, old.JSON, mustJSON(a), a.RawHash) {
+							modified++
+						}
+						continue
+					}
+					if err := s.autoApproveBreadthModification(ctx, targetID, p, a, old.ID, old.JSON); err != nil {
+						return err
+					}
+					modified++
+				}
+				continue
+			}
+			if !ok {
 				// Carry the raw hash so approval can detect an upstream edit
 				// made after this "added" event was recorded (A13).
 				if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "added", a.Identifier, "{}", mustJSON(a), a.RawHash) {
 					added++
 				}
 			} else if old.Status == "suspended" {
-				if _, err := s.db.ExecContext(ctx, `DELETE FROM bounty_scope_decisions
-					WHERE target_id=? AND program_id=? AND program_asset_id=? AND event_type='added'`,
-					targetID, p.ID, a.ID); err != nil {
-					return err
-				}
 				if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "added", a.Identifier, "{}", mustJSON(a), a.RawHash) {
 					added++
 				}
@@ -742,58 +990,6 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 		}
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE project_programs SET last_scope_hash=?,last_checked_at=CURRENT_TIMESTAMP WHERE target_id=? AND program_id=?`, p.ScopeHash, targetID, p.ID)
-	// Refresh this program's typed deny rules in target_exclusions. Only rows
-	// owned by (target_id, source='bounty', program_id) are reconciled; manual
-	// rules and other programs' rules stay untouched.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	prevRows, err := tx.QueryContext(ctx, `SELECT pattern FROM target_exclusions WHERE target_id=? AND source='bounty' AND program_id=?`, targetID, programID)
-	if err != nil {
-		return err
-	}
-	previousRules := map[string]struct{}{}
-	for prevRows.Next() {
-		var pattern string
-		if err := prevRows.Scan(&pattern); err != nil {
-			prevRows.Close()
-			return err
-		}
-		previousRules[pattern] = struct{}{}
-	}
-	if err := prevRows.Err(); err != nil {
-		prevRows.Close()
-		return err
-	}
-	prevRows.Close()
-
-	newDenyRules := programDenyRules(p)
-	currentRules := make(map[string]struct{}, len(newDenyRules))
-	for _, pattern := range newDenyRules {
-		currentRules[pattern] = struct{}{}
-	}
-	for pattern := range previousRules {
-		if _, ok := currentRules[pattern]; !ok {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM target_exclusions WHERE target_id=? AND source='bounty' AND program_id=? AND pattern=?`, targetID, programID, pattern); err != nil {
-				return err
-			}
-		}
-	}
-	for _, pattern := range newDenyRules {
-		if _, ok := previousRules[pattern]; !ok {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO target_exclusions (id,target_id,source,program_id,pattern) VALUES (?,?,'bounty',?,?)`, uuid.New().String(), targetID, programID, pattern); err != nil {
-				return err
-			}
-		}
-	}
-	// Commit the deny snapshot before recording rule events. createRuleEvent
-	// writes through s.db on another connection; an open write transaction here
-	// would block that insert until the SQLite busy timeout and drop the event.
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 
 	// A deny rule can be added or withdrawn without any asset row. Record the
 	// rule itself as an approved upstream event so Changes shows the real edit.
@@ -816,6 +1012,9 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 	}
 	if added+removed+modified+ruleAdded+ruleRemoved > 0 {
 		body := fmt.Sprintf("%s scope changed: %d added, %d removed, %d modified, %d rules added, %d rules withdrawn. New assets require approval; removed assets were suspended.", p.Name, added, removed, modified, ruleAdded, ruleRemoved)
+		if watchOnly == 1 {
+			body = fmt.Sprintf("%s scope changed: %d added, %d removed, %d modified, %d rules added, %d rules withdrawn. Eligible web additions were auto-approved; removed assets were suspended.", p.Name, added, removed, modified, ruleAdded, ruleRemoved)
+		}
 		// Two paths can reconcile the same project (detail refresh and the
 		// "missing program" sweep). Key the bell on the resulting scope hash so
 		// a concurrent/duplicate reconcile cannot create a second row or event.
@@ -834,6 +1033,162 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 				cb(targetID, "bounty_scope_change", "medium")
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID string, p Program, a Asset, newJSON, fingerprint string, isSuspended bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	metaJSON, _ := json.Marshal(map[string]any{
+		"provider":        p.Provider,
+		"program":         p.Handle,
+		"raw_hash":        a.RawHash,
+		"eligible_bounty": a.EligibleBounty,
+		"max_severity":    a.MaxSeverity,
+		"instruction":     a.Instruction,
+		"decision_source": "auto",
+	})
+	res, err := tx.ExecContext(ctx, `INSERT INTO assets(
+		id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?, 'approved',0,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+		ON CONFLICT(target_id,value) DO UPDATE SET
+			value=excluded.value,
+			kind=excluded.kind,
+			asset_type=excluded.asset_type,
+			source=excluded.source,
+			source_id=excluded.source_id,
+			approval_status='approved',
+			monitor_enabled=0,
+			metadata=excluded.metadata,
+			created_at=assets.created_at,
+			updated_at=CURRENT_TIMESTAMP
+		WHERE assets.source <> 'watch:scope'`,
+		uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
+		"bounty:"+p.Provider, a.ID, string(metaJSON))
+	if err != nil {
+		return err
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return err
+	} else if affected == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE assets SET source='bounty:'||?, source_id=?, kind=?, asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END,
+			approval_status='approved', initial_import=0, monitor_enabled=0, metadata=?, created_at=assets.created_at, updated_at=CURRENT_TIMESTAMP
+			WHERE target_id=? AND value=? AND source='watch:scope'`, p.Provider, a.ID, managedAssetKind(a), a.AssetType, string(metaJSON), targetID, a.Identifier); err != nil {
+			return err
+		}
+	}
+	if isSuspended {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND value<>? AND COALESCE(source,'')<>'watch:scope'`,
+			targetID, a.ID, a.Identifier); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status='superseded'
+		WHERE target_id=? AND program_asset_id=? AND event_type='added' AND status='pending'`, targetID, a.ID); err != nil {
+		return err
+	}
+	eventID := uuid.New().String()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
+		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,detected_at,resolved_at)
+		VALUES(?,?,?,?,?,?, '{}', ?, 'approved', ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		eventID, targetID, p.ID, a.ID, "added", a.Identifier, newJSON, fingerprint, a.RawHash); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_decisions
+		(id,target_id,program_id,program_asset_id,event_type,identifier,fingerprint,decision,resolved_event_id)
+		VALUES(?,?,?,?,'added',?,?,'approve',?)
+		ON CONFLICT(target_id,program_id,program_asset_id,event_type,fingerprint)
+		DO UPDATE SET decision='approve',resolved_event_id=excluded.resolved_event_id,decided_at=CURRENT_TIMESTAMP`,
+		uuid.New().String(), targetID, p.ID, a.ID, a.Identifier, fingerprint, eventID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE targets
+		SET watch_next_run = datetime('now'), updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+		  AND COALESCE(watch_only, 0) = 1
+		  AND COALESCE(watch_paused, 0) = 0
+		  AND watch_next_run IS NOT NULL
+		  AND watch_next_run > datetime('now')
+	`, targetID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.onScopeEvent != nil {
+		s.onScopeEvent(ctx, targetID, p.ID, eventID, "added", a.Identifier)
+	}
+	return nil
+}
+
+func (s *Service) autoApproveBreadthModification(ctx context.Context, targetID string, p Program, a Asset, assetRowID, oldJSON string) error {
+	newJSON := mustJSON(a)
+	fingerprint := scopeEventFingerprintWithHash("modified", a.Identifier, oldJSON, newJSON, a.RawHash)
+	metaJSON, _ := json.Marshal(map[string]any{
+		"provider":        p.Provider,
+		"program":         p.Handle,
+		"raw_hash":        a.RawHash,
+		"eligible_bounty": a.EligibleBounty,
+		"max_severity":    a.MaxSeverity,
+		"instruction":     a.Instruction,
+	})
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `UPDATE assets
+		SET name=?, value=?, kind=?, asset_type=?, metadata=?, updated_at=CURRENT_TIMESTAMP
+		WHERE id=? AND COALESCE(source,'') <> 'watch:scope'`,
+		a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, string(metaJSON), assetRowID)
+	if err != nil {
+		return err
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return err
+	} else if affected == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE assets SET asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END, updated_at=CURRENT_TIMESTAMP
+			WHERE id=? AND source='watch:scope'`, a.AssetType, assetRowID); err != nil {
+			return err
+		}
+	}
+	// An upstream rename must not leave the old identifier approved as a second
+	// scope asset (which would later emit a spurious "removed" event).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND value<>? AND COALESCE(source,'') <> 'watch:scope'`,
+		targetID, a.ID, a.Identifier); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status='superseded'
+		WHERE target_id=? AND program_asset_id=? AND event_type='modified' AND status='pending'`, targetID, a.ID); err != nil {
+		return err
+	}
+	eventID := uuid.New().String()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
+		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,detected_at,resolved_at)
+		VALUES(?,?,?,?,?,?,?,?,'approved',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+		eventID, targetID, p.ID, a.ID, "modified", a.Identifier, oldJSON, newJSON, fingerprint, a.RawHash); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_decisions
+		(id,target_id,program_id,program_asset_id,event_type,identifier,fingerprint,decision,resolved_event_id)
+		VALUES(?,?,?,?,'modified',?,?,'approve',?)
+		ON CONFLICT(target_id,program_id,program_asset_id,event_type,fingerprint)
+		DO UPDATE SET decision='approve',resolved_event_id=excluded.resolved_event_id,decided_at=CURRENT_TIMESTAMP`,
+		uuid.New().String(), targetID, p.ID, a.ID, a.Identifier, fingerprint, eventID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.onScopeEvent != nil {
+		s.onScopeEvent(ctx, targetID, p.ID, eventID, "modified", a.Identifier)
 	}
 	return nil
 }
@@ -901,19 +1256,50 @@ func scopeEventFingerprint(eventType, identifier, oldJSON, newJSON string) strin
 	return hex.EncodeToString(sum[:])
 }
 
+// scopeDecisionKey is a stable, case-insensitive identifier key used by reject
+// memory. Unlike an event fingerprint it survives upstream metadata edits.
+func scopeDecisionKey(identifier string) string {
+	return "identifier:" + strings.ToLower(strings.TrimSpace(identifier))
+}
+
+// hasRejectDecision reports whether the operator rejected this identifier for
+// the target/program. Breadth auto-approval must honour it for additions,
+// modifications and suspended reactivations alike.
+func (s *Service) hasRejectDecision(ctx context.Context, targetID, programID, identifier string) bool {
+	if strings.TrimSpace(identifier) == "" {
+		return false
+	}
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_scope_decisions
+		WHERE target_id=? AND program_id=? AND LOWER(identifier)=LOWER(?) AND decision='reject'`,
+		targetID, programID, strings.TrimSpace(identifier)).Scan(&n)
+	return n > 0
+}
+
+func scopeEventFingerprintWithHash(eventType, identifier, oldJSON, newJSON, rawHash string) string {
+	if rawHash != "" && eventType != "removed" {
+		return scopeEventFingerprint(eventType, identifier, oldJSON, newJSON+"\x00"+rawHash)
+	}
+	return scopeEventFingerprint(eventType, identifier, oldJSON, newJSON)
+}
+
 // createScopeEvent inserts a pending review event unless the fingerprint was
 // already decided or a pending event exists. It reports whether a row was
 // inserted so callers count and notify only for genuinely new changes.
 func (s *Service) createScopeEvent(ctx context.Context, targetID, programID, assetID, eventType, identifier, oldJSON, newJSON string, stateHash ...string) bool {
-	fingerprint := scopeEventFingerprint(eventType, identifier, oldJSON, newJSON)
-	// RawHash is hidden from the JSON payload, so a raw-only upstream edit would
-	// otherwise produce the same fingerprint. Fold it in for modifications.
-	if len(stateHash) > 0 && stateHash[0] != "" {
-		fingerprint = scopeEventFingerprint(eventType, identifier, oldJSON, newJSON+"\x00"+stateHash[0])
+	rawHash := ""
+	if len(stateHash) > 0 {
+		rawHash = stateHash[0]
 	}
+	fingerprint := scopeEventFingerprintWithHash(eventType, identifier, oldJSON, newJSON, rawHash)
 	var decided int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_scope_decisions WHERE target_id=? AND program_id=? AND program_asset_id=? AND event_type=? AND fingerprint=?`, targetID, programID, assetID, eventType, fingerprint).Scan(&decided)
 	if decided > 0 {
+		return false
+	}
+	// A rejected identifier stays rejected even when upstream metadata changes
+	// produce a different event fingerprint.
+	if s.hasRejectDecision(ctx, targetID, programID, identifier) {
 		return false
 	}
 	// A newer proposal supersedes an older pending one instead of being hidden
@@ -929,10 +1315,7 @@ func (s *Service) createScopeEvent(ctx context.Context, targetID, programID, ass
 		}
 		_, _ = s.db.ExecContext(ctx, `UPDATE bounty_scope_events SET status='superseded' WHERE id=?`, pendingID)
 	}
-	rawHash := ""
-	if len(stateHash) > 0 {
-		rawHash = stateHash[0]
-	}
+	// rawHash already extracted above for fingerprint calculation.
 	eventID := uuid.New().String()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO bounty_scope_events(id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash) VALUES(?,?,?,?,?,?,?,?, 'pending',?,?)`, eventID, targetID, programID, assetID, eventType, identifier, oldJSON, newJSON, fingerprint, rawHash)
 	if err != nil {
@@ -993,7 +1376,7 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 			if proposedRawHash != "" && proposedRawHash != a.RawHash {
 				return fmt.Errorf("scope changed since this proposal; refresh the program and review the new event")
 			}
-			meta := map[string]any{"raw_hash": a.RawHash, "eligible_bounty": bounty == 1, "max_severity": a.MaxSeverity, "instruction": a.Instruction}
+			meta := map[string]any{"raw_hash": a.RawHash, "eligible_bounty": bounty == 1, "max_severity": a.MaxSeverity, "instruction": a.Instruction, "decision_source": "manual"}
 			metaJSON, _ := json.Marshal(meta)
 			assetMonitorEnabled := 1
 			if watchOnly == 1 {
@@ -1003,14 +1386,14 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 			// (source='watch:scope'): that row is the operator's landed scope
 			// and keeps its own source, asset_type and metadata. The WHERE on
 			// the conflict clause leaves the landed row untouched.
-			res, err := tx.ExecContext(ctx, `INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,monitor_enabled,metadata,updated_at) VALUES(?,?,?,?,?,?, 'bounty:catalog',?,'approved',?,?,CURRENT_TIMESTAMP) ON CONFLICT(target_id,value) DO UPDATE SET value=excluded.value,kind=excluded.kind,asset_type=excluded.asset_type,source='bounty:catalog',source_id=excluded.source_id,approval_status='approved',monitor_enabled=excluded.monitor_enabled,metadata=excluded.metadata,updated_at=CURRENT_TIMESTAMP WHERE assets.source <> 'watch:scope'`, uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, a.ID, assetMonitorEnabled, string(metaJSON))
+			res, err := tx.ExecContext(ctx, `INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,updated_at) VALUES(?,?,?,?,?,?, 'bounty:catalog',?,'approved',0,?,?,CURRENT_TIMESTAMP) ON CONFLICT(target_id,value) DO UPDATE SET value=excluded.value,kind=excluded.kind,asset_type=excluded.asset_type,source='bounty:catalog',source_id=excluded.source_id,approval_status='approved',monitor_enabled=excluded.monitor_enabled,metadata=excluded.metadata,created_at=assets.created_at,updated_at=CURRENT_TIMESTAMP WHERE assets.source <> 'watch:scope'`, uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, a.ID, assetMonitorEnabled, string(metaJSON))
 			if err != nil {
 				return err
 			}
 			if affected, err := res.RowsAffected(); err != nil {
 				return err
 			} else if affected == 0 {
-				if _, err := tx.ExecContext(ctx, `UPDATE assets SET source_id=?, asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END, approval_status='approved', updated_at=CURRENT_TIMESTAMP WHERE target_id=? AND value=? AND source='watch:scope'`, a.ID, a.AssetType, targetID, a.Identifier); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE assets SET source='bounty:catalog', source_id=?, kind=?, asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END, approval_status='approved', initial_import=0, metadata=?, created_at=assets.created_at, updated_at=CURRENT_TIMESTAMP WHERE target_id=? AND value=? AND source='watch:scope'`, a.ID, managedAssetKind(a), a.AssetType, string(metaJSON), targetID, a.Identifier); err != nil {
 					return err
 				}
 			}

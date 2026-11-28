@@ -231,7 +231,7 @@ export function scopeEventSummary(
       else if (item.scope_status === 'superseded') verb = 'Proposal superseded.'
       else if (item.scope_status === 'rejected') verb = 'Proposal dismissed.'
       else verb = 'Scope added.'
-    } else if (item.source === 'watch_scope') {
+    } else {
       verb = 'Host landed.'
     }
   }

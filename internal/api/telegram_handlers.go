@@ -109,7 +109,6 @@ func (h *Handler) handleUpdateTelegramChat(w http.ResponseWriter, r *http.Reques
 		NotifyMonitoring        *bool   `json:"notify_monitoring"`
 		NotifyWatchScanStarted  *bool   `json:"notify_watch_scan_started"`
 		NotifyWatchScanFinished *bool   `json:"notify_watch_scan_finished"`
-		NotifyScopeLanded       *bool   `json:"notify_scope_landed"`
 		NotifyNewHost           *bool   `json:"notify_new_host"`
 		NotifyProgramScope      *bool   `json:"notify_program_scope"`
 		NotifyHTTPStatus        *bool   `json:"notify_http_status"`
@@ -147,9 +146,6 @@ func (h *Handler) handleUpdateTelegramChat(w http.ResponseWriter, r *http.Reques
 	}
 	if patch.NotifyWatchScanFinished != nil {
 		current.NotifyWatchScanFinished = *patch.NotifyWatchScanFinished
-	}
-	if patch.NotifyScopeLanded != nil {
-		current.NotifyScopeLanded = *patch.NotifyScopeLanded
 	}
 	if patch.NotifyNewHost != nil {
 		current.NotifyNewHost = *patch.NotifyNewHost

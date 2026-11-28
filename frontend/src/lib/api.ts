@@ -3,7 +3,7 @@ import type {
   Parameter, DirectoryFinding, AdminPanelFinding, BackupFinding, OpenRedirectFinding,
   NucleiFinding, VulnFinding, Task, TaskLog, TaskPhase, DashboardStats, AttackPath,
   NetworkService, IngramCamera, Asset, FileBodyResponse, ChangeEntry, WatchRound,
-  BountyProgram, BountySyncState, BountyScopeEvent,
+  BountyProgram, BountySyncState, BountyScopeEvent, ProgramRevision, TargetBountyHistory,
 } from '../types'
 
 const BASE = '/api'
@@ -93,6 +93,14 @@ export const targets = {
     req<void>(`/targets/${id}/assets/${aid}`, { method: 'PATCH', body: JSON.stringify(data) }),
   deleteAsset: (id: string, aid: string) =>
     req<void>(`/targets/${id}/assets/${aid}`, { method: 'DELETE' }),
+  addExclusion: (id: string, pattern: string) =>
+    req<{ exclude_scope: string; changed: boolean }>(`/targets/${id}/exclude-scope`, {
+      method: 'POST', body: JSON.stringify({ pattern }),
+    }),
+  removeExclusion: (id: string, pattern: string) =>
+    req<{ exclude_scope: string; changed: boolean }>(`/targets/${id}/exclude-scope?pattern=${encodeURIComponent(pattern)}`, {
+      method: 'DELETE',
+    }),
   scanAsset: (id: string, aid: string, modules: string[]) =>
     req<{ id: string }>(`/targets/${id}/assets/${aid}/scan`, { method: 'POST', body: JSON.stringify({ modules }) }),
   update: (id: string, data: Partial<Target>) =>
@@ -107,10 +115,6 @@ export const targets = {
   bulkCoverage: (ids: string[], watchOnly: boolean) =>
     req<{ results: { id: string; ok: boolean; reason?: string; assets?: string[] }[] }>(
       '/targets/bulk/coverage', { method: 'POST', body: JSON.stringify({ ids, watch_only: watchOnly }) }),
-  watchScopeEvents: (id: string) =>
-    req<{ events: WatchScopeEvent[] }>(`/targets/${id}/watch-scope-events`),
-  promoteWatchScope: (id: string, values: string[]) =>
-    req<{ promoted: number }>(`/targets/${id}/watch-scope/promote`, { method: 'POST', body: JSON.stringify({ values }) }),
   setAuth: (id: string, headers: Record<string,string>) =>
     req<void>(`/targets/${id}/auth`, { method: 'PATCH', body: JSON.stringify({ auth_headers: headers }) }),
   graph: (id: string) => req<{ attack_paths: AttackPath[]; nodes: unknown[]; edges: unknown[] }>(`/targets/${id}/graph`),
@@ -240,6 +244,8 @@ export const bounty = {
   events: (targetId: string) => req<BountyScopeEvent[]>(`/targets/${targetId}/bounty-events`),
   resolveEvent: (targetId: string, eventId: string, decision: 'approve' | 'reject') =>
     req<{ status: string }>(`/targets/${targetId}/bounty-events/${eventId}`, { method: 'POST', body: JSON.stringify({ decision }) }),
+  programHistory: (programId: string) => req<ProgramRevision[]>(`/bounty/programs/${programId}/history`),
+  targetHistory: (targetId: string) => req<TargetBountyHistory>(`/targets/${targetId}/bounty-history`),
   favorites: () => req<Record<string, BountyFavorite>>('/bounty/favorites'),
   setFavorite: (programId: string, autoScanPolicy: string, watchIntervalHours?: number) =>
     req<{ status: string }>(`/bounty/programs/${programId}/favorite`, { method: 'POST', body: JSON.stringify({ auto_scan_policy: autoScanPolicy, watch_interval_hours: watchIntervalHours }) }),
@@ -477,24 +483,10 @@ export interface ScanConfig {
   watch_source_timeout_minutes: number
   watch_enumeration_sources: string[]
   watch_rows_retention_days: number
-  watch_scope_events_retention_days: number
   watch_changes_retention_days?: number
   watch_notify_host_cap: number
   watch_fail_limit: number
   watch_module_set: string[]
-}
-
-/** One landing event of the breadth tier (the audit trail). */
-export interface WatchScopeEvent {
-  id: string
-  target_id: string
-  program_id: string
-  identifier: string
-  event_type: string
-  asset_id: string
-  detected_at: string
-  announced: number
-  metadata?: string
 }
 
 export type TelegramRole = 'viewer' | 'operator' | 'admin'
@@ -502,7 +494,7 @@ export interface TelegramChat {
   id: string; chat_id: string; label: string; role: TelegramRole; enabled: boolean
   notify_scan_started: boolean; notify_phase_finished: boolean; notify_scan_finished: boolean
   notify_findings: boolean; notify_monitoring: boolean
-  notify_watch_scan_started: boolean; notify_watch_scan_finished: boolean; notify_scope_landed: boolean; notify_new_host: boolean
+  notify_watch_scan_started: boolean; notify_watch_scan_finished: boolean; notify_new_host: boolean
   notify_program_scope: boolean; notify_http_status: boolean
   created_at: string; updated_at: string
 }

@@ -265,7 +265,6 @@ func (s *Scheduler) watchScheduler() {
 	s.drainPendingWatchTasks()
 	s.runDueWatchRounds()
 	s.drainPendingWatchTasks()
-	s.flushScopeLandings()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -290,9 +289,6 @@ func (s *Scheduler) watchScheduler() {
 			s.drainPendingWatchTasks()
 			s.runDueWatchRounds()
 			s.drainPendingWatchTasks()
-			// The grouped scope-landed message is flushed once per tick window,
-			// across ALL projects (D25).
-			s.flushScopeLandings()
 		}
 	}
 }

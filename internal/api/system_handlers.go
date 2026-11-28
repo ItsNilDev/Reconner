@@ -138,21 +138,20 @@ type scanConfigPayload struct {
 	// HealthyEnvelope_* are read-only hints: the safe per-lane caps for this host.
 	// The operator's values are honored up to these numbers; live pressure may
 	// brake them temporarily.
-	HealthyEnvelopeTotal          int      `json:"envelope_total"`
-	HealthyEnvelopeDeep           int      `json:"envelope_deep"`
-	HealthyEnvelopeWatch          int      `json:"envelope_watch"`
-	WatchHTTPThreads              int      `json:"watch_http_threads"`
-	WatchHTTPRateLimit            int      `json:"watch_http_rate_limit"`
-	WatchRoundsMinGap             int      `json:"watch_rounds_min_gap"`
-	WatchRoundIntervalHours       int      `json:"watch_round_interval_hours"`
-	WatchSourceTimeoutMinutes     int      `json:"watch_source_timeout_minutes"`
-	WatchEnumerationSources       []string `json:"watch_enumeration_sources"`
-	WatchRowsRetentionDays        int      `json:"watch_rows_retention_days"`
-	WatchScopeEventsRetentionDays int      `json:"watch_scope_events_retention_days"`
-	WatchChangesRetentionDays     int      `json:"watch_changes_retention_days"`
-	WatchNotifyHostCap            int      `json:"watch_notify_host_cap"`
-	WatchFailLimit                int      `json:"watch_fail_limit"`
-	WatchModuleSet                []string `json:"watch_module_set"`
+	HealthyEnvelopeTotal      int      `json:"envelope_total"`
+	HealthyEnvelopeDeep       int      `json:"envelope_deep"`
+	HealthyEnvelopeWatch      int      `json:"envelope_watch"`
+	WatchHTTPThreads          int      `json:"watch_http_threads"`
+	WatchHTTPRateLimit        int      `json:"watch_http_rate_limit"`
+	WatchRoundsMinGap         int      `json:"watch_rounds_min_gap"`
+	WatchRoundIntervalHours   int      `json:"watch_round_interval_hours"`
+	WatchSourceTimeoutMinutes int      `json:"watch_source_timeout_minutes"`
+	WatchEnumerationSources   []string `json:"watch_enumeration_sources"`
+	WatchRowsRetentionDays    int      `json:"watch_rows_retention_days"`
+	WatchChangesRetentionDays int      `json:"watch_changes_retention_days"`
+	WatchNotifyHostCap        int      `json:"watch_notify_host_cap"`
+	WatchFailLimit            int      `json:"watch_fail_limit"`
+	WatchModuleSet            []string `json:"watch_module_set"`
 	// DefaultDNSResolvers / DefaultNucleiRepos are read-only hints so the UI can
 	// show what the built-in defaults are when the operator has set nothing.
 	DefaultDNSResolvers []string `json:"default_dns_resolvers"`
@@ -182,33 +181,32 @@ func (h *Handler) handleGetScanConfig(w http.ResponseWriter, _ *http.Request) {
 	h.cfg.RLock()
 	cfgGlobal, cfgDeep, cfgWatch := h.cfg.ConcurrencyLimits()
 	payload := scanConfigPayload{
-		DNSResolvers:                  append([]string(nil), h.cfg.DNSResolvers...),
-		SubdomainRecursionDepth:       h.cfg.SubdomainRecursionDepth,
-		SubdomainRecursionEnabled:     h.cfg.SubdomainRecursionEnabled,
-		HTTPCatchallDetection:         h.cfg.HTTPCatchallDetection,
-		NucleiExcludeTemplateIDs:      append([]string(nil), h.cfg.NucleiExcludeTemplateIDs...),
-		NucleiExtraTemplateRepos:      append([]string(nil), h.cfg.NucleiExtraTemplateRepos...),
-		MonitorModules:                append([]string(nil), h.cfg.MonitorModules...),
-		MaxConcurrentScans:            cfgGlobal,
-		MaxConcurrentDeepScans:        cfgDeep,
-		MaxConcurrentWatchScans:       cfgWatch,
-		HealthyEnvelopeTotal:          envTotal,
-		HealthyEnvelopeDeep:           envDeep,
-		HealthyEnvelopeWatch:          envWatch,
-		WatchHTTPThreads:              h.cfg.Limits.WatchHTTPThreads,
-		WatchHTTPRateLimit:            h.cfg.Limits.WatchHTTPRateLimit,
-		WatchRoundsMinGap:             h.cfg.WatchRoundsMinGap,
-		WatchRoundIntervalHours:       h.cfg.WatchRoundIntervalHours,
-		WatchSourceTimeoutMinutes:     h.cfg.WatchSourceTimeoutMinutes,
-		WatchEnumerationSources:       append([]string(nil), h.cfg.WatchEnumerationSources...),
-		WatchRowsRetentionDays:        h.cfg.WatchRowsRetentionDays,
-		WatchScopeEventsRetentionDays: h.cfg.WatchScopeEventsRetentionDays,
-		WatchChangesRetentionDays:     effectiveWatchChangesRetentionDays(h.cfg.WatchChangesRetentionDays),
-		WatchNotifyHostCap:            h.cfg.WatchNotifyHostCap,
-		WatchFailLimit:                h.cfg.WatchFailLimit,
-		WatchModuleSet:                []string{"subdomain_enum", "http_probe"},
-		DefaultDNSResolvers:           config.DefaultDNSResolvers,
-		DefaultNucleiRepos:            scanner.DefaultNucleiExtraRepos(),
+		DNSResolvers:              append([]string(nil), h.cfg.DNSResolvers...),
+		SubdomainRecursionDepth:   h.cfg.SubdomainRecursionDepth,
+		SubdomainRecursionEnabled: h.cfg.SubdomainRecursionEnabled,
+		HTTPCatchallDetection:     h.cfg.HTTPCatchallDetection,
+		NucleiExcludeTemplateIDs:  append([]string(nil), h.cfg.NucleiExcludeTemplateIDs...),
+		NucleiExtraTemplateRepos:  append([]string(nil), h.cfg.NucleiExtraTemplateRepos...),
+		MonitorModules:            append([]string(nil), h.cfg.MonitorModules...),
+		MaxConcurrentScans:        cfgGlobal,
+		MaxConcurrentDeepScans:    cfgDeep,
+		MaxConcurrentWatchScans:   cfgWatch,
+		HealthyEnvelopeTotal:      envTotal,
+		HealthyEnvelopeDeep:       envDeep,
+		HealthyEnvelopeWatch:      envWatch,
+		WatchHTTPThreads:          h.cfg.Limits.WatchHTTPThreads,
+		WatchHTTPRateLimit:        h.cfg.Limits.WatchHTTPRateLimit,
+		WatchRoundsMinGap:         h.cfg.WatchRoundsMinGap,
+		WatchRoundIntervalHours:   h.cfg.WatchRoundIntervalHours,
+		WatchSourceTimeoutMinutes: h.cfg.WatchSourceTimeoutMinutes,
+		WatchEnumerationSources:   append([]string(nil), h.cfg.WatchEnumerationSources...),
+		WatchRowsRetentionDays:    h.cfg.WatchRowsRetentionDays,
+		WatchChangesRetentionDays: effectiveWatchChangesRetentionDays(h.cfg.WatchChangesRetentionDays),
+		WatchNotifyHostCap:        h.cfg.WatchNotifyHostCap,
+		WatchFailLimit:            h.cfg.WatchFailLimit,
+		WatchModuleSet:            []string{"subdomain_enum", "http_probe"},
+		DefaultDNSResolvers:       config.DefaultDNSResolvers,
+		DefaultNucleiRepos:        scanner.DefaultNucleiExtraRepos(),
 	}
 	h.cfg.RUnlock()
 	h.writeSuccess(w, payload)
@@ -229,20 +227,19 @@ func (h *Handler) handleUpdateScanConfig(w http.ResponseWriter, r *http.Request)
 		MonitorModules            *[]string `json:"monitor_modules"`
 		// Watch-tier knobs. Every numeric value is clamped; an omitted field is
 		// left unchanged.
-		MaxConcurrentScans            *int      `json:"max_concurrent_scans"`
-		MaxConcurrentDeepScans        *int      `json:"max_concurrent_deep_scans"`
-		MaxConcurrentWatchScans       *int      `json:"max_concurrent_watch_scans"`
-		WatchHTTPThreads              *int      `json:"watch_http_threads"`
-		WatchHTTPRateLimit            *int      `json:"watch_http_rate_limit"`
-		WatchRoundsMinGap             *int      `json:"watch_rounds_min_gap"`
-		WatchRoundIntervalHours       *int      `json:"watch_round_interval_hours"`
-		WatchSourceTimeoutMinutes     *int      `json:"watch_source_timeout_minutes"`
-		WatchEnumerationSources       *[]string `json:"watch_enumeration_sources"`
-		WatchRowsRetentionDays        *int      `json:"watch_rows_retention_days"`
-		WatchScopeEventsRetentionDays *int      `json:"watch_scope_events_retention_days"`
-		WatchChangesRetentionDays     *int      `json:"watch_changes_retention_days"`
-		WatchNotifyHostCap            *int      `json:"watch_notify_host_cap"`
-		WatchFailLimit                *int      `json:"watch_fail_limit"`
+		MaxConcurrentScans        *int      `json:"max_concurrent_scans"`
+		MaxConcurrentDeepScans    *int      `json:"max_concurrent_deep_scans"`
+		MaxConcurrentWatchScans   *int      `json:"max_concurrent_watch_scans"`
+		WatchHTTPThreads          *int      `json:"watch_http_threads"`
+		WatchHTTPRateLimit        *int      `json:"watch_http_rate_limit"`
+		WatchRoundsMinGap         *int      `json:"watch_rounds_min_gap"`
+		WatchRoundIntervalHours   *int      `json:"watch_round_interval_hours"`
+		WatchSourceTimeoutMinutes *int      `json:"watch_source_timeout_minutes"`
+		WatchEnumerationSources   *[]string `json:"watch_enumeration_sources"`
+		WatchRowsRetentionDays    *int      `json:"watch_rows_retention_days"`
+		WatchChangesRetentionDays *int      `json:"watch_changes_retention_days"`
+		WatchNotifyHostCap        *int      `json:"watch_notify_host_cap"`
+		WatchFailLimit            *int      `json:"watch_fail_limit"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		h.writeError(w, http.StatusBadRequest, "invalid body")
@@ -345,7 +342,6 @@ func (h *Handler) handleUpdateScanConfig(w http.ResponseWriter, r *http.Request)
 		prevWatchSourceTimeoutMinutes := h.cfg.WatchSourceTimeoutMinutes
 		prevWatchSources := h.cfg.WatchEnumerationSources
 		prevWatchRowsRet := h.cfg.WatchRowsRetentionDays
-		prevWatchScopeRet := h.cfg.WatchScopeEventsRetentionDays
 		prevWatchChangesRet := h.cfg.WatchChangesRetentionDays
 		prevWatchNotifyCap := h.cfg.WatchNotifyHostCap
 		prevWatchFailLimit := h.cfg.WatchFailLimit
@@ -416,9 +412,6 @@ func (h *Handler) handleUpdateScanConfig(w http.ResponseWriter, r *http.Request)
 			if body.WatchRowsRetentionDays != nil {
 				h.cfg.WatchRowsRetentionDays = clamp(*body.WatchRowsRetentionDays, 1, 365)
 			}
-			if body.WatchScopeEventsRetentionDays != nil {
-				h.cfg.WatchScopeEventsRetentionDays = clamp(*body.WatchScopeEventsRetentionDays, 1, 3650)
-			}
 			if body.WatchChangesRetentionDays != nil {
 				h.cfg.WatchChangesRetentionDays = clamp(*body.WatchChangesRetentionDays, 1, 3650)
 			}
@@ -450,7 +443,6 @@ func (h *Handler) handleUpdateScanConfig(w http.ResponseWriter, r *http.Request)
 			h.cfg.WatchSourceTimeoutMinutes = prevWatchSourceTimeoutMinutes
 			h.cfg.WatchEnumerationSources = prevWatchSources
 			h.cfg.WatchRowsRetentionDays = prevWatchRowsRet
-			h.cfg.WatchScopeEventsRetentionDays = prevWatchScopeRet
 			h.cfg.WatchChangesRetentionDays = prevWatchChangesRet
 			h.cfg.WatchNotifyHostCap = prevWatchNotifyCap
 			h.cfg.WatchFailLimit = prevWatchFailLimit

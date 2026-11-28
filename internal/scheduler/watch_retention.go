@@ -217,16 +217,13 @@ func (s *Scheduler) pruneWatchRowsTx(targetIDs []string, days int) error {
 	return tx.Commit()
 }
 
-// pruneWatchGlobalHistory removes old watch logs, phases, scope events and
-// finished task rows. It runs even when no watch-only target remains: mixed
-// projects and projects flipped back to deep still leave watch history behind.
+// pruneWatchGlobalHistory removes old watch logs, phases and finished task
+// rows. Archived scope events are kept as audit history and are never pruned.
+// It runs even when no watch-only target remains: mixed projects and projects
+// flipped back to deep still leave watch history behind.
 func (s *Scheduler) pruneWatchGlobalHistory() {
-	scopeDays := 180
-	if s.cfg != nil && s.cfg.WatchScopeEventsRetentionDays > 0 {
-		scopeDays = s.cfg.WatchScopeEventsRetentionDays
-	}
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := s.pruneWatchGlobalHistoryTx(scopeDays); err != nil {
+		if err := s.pruneWatchGlobalHistoryTx(); err != nil {
 			if attempt == 0 && strings.Contains(strings.ToLower(err.Error()), "busy") {
 				time.Sleep(2 * time.Second)
 				continue
@@ -238,7 +235,7 @@ func (s *Scheduler) pruneWatchGlobalHistory() {
 	}
 }
 
-func (s *Scheduler) pruneWatchGlobalHistoryTx(scopeDays int) error {
+func (s *Scheduler) pruneWatchGlobalHistoryTx() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -301,16 +298,7 @@ func (s *Scheduler) pruneWatchGlobalHistoryTx(scopeDays int) error {
 		s.logger.Info("Watch retention prune", "table", "task_logs/task_phases", "tasks", len(pruneTaskIDs))
 	}
 
-	res, err := tx.Exec(`DELETE FROM watch_scope_events
-		WHERE COALESCE(detected_at,CURRENT_TIMESTAMP) < datetime('now','-' || ? || ' days')`, scopeDays)
-	if err != nil {
-		return fmt.Errorf("watch_scope_events: %w", err)
-	}
-	if n, err := res.RowsAffected(); err == nil && n > 0 {
-		s.logger.Info("Watch retention prune", "table", "watch_scope_events", "rows", n)
-	}
-
-	res, err = tx.Exec(`DELETE FROM tasks WHERE type = ?
+	res, err := tx.Exec(`DELETE FROM tasks WHERE type = ?
 		AND status IN ('finished','failed','cancelled')
 		AND COALESCE(finished_at,created_at) < datetime('now','-' || ? || ' days')`,
 		watchScanType, watchTaskRetentionDays)

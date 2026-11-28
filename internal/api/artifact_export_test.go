@@ -162,7 +162,6 @@ func TestTargetArtifactArchiveIncludesWatchScopeAndCSSDatasets(t *testing.T) {
 	}
 	want := map[string]string{
 		"watch_round_changes":        "wrc-1",
-		"watch_scope_events":         "wse-1",
 		"watch_hosts":                "app.watch.example.test",
 		"bounty_scope_events":        "bse-1",
 		"http_observation_baselines": "https://app.watch.example.test",

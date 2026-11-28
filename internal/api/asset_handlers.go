@@ -196,8 +196,8 @@ func (h *Handler) handleListAssets(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.db.QueryContext(r.Context(),
 		`SELECT id, target_id, COALESCE(name,''), value, COALESCE(kind,'web'), COALESCE(asset_type,'domain'),
 		 COALESCE(source,'manual'), COALESCE(source_id,''), COALESCE(approval_status,'approved'),
-		 COALESCE(monitor_enabled,1), COALESCE(metadata,'{}'), created_at, COALESCE(updated_at,created_at)
-		 FROM assets WHERE target_id = ? ORDER BY created_at ASC`, id)
+		 COALESCE(initial_import,1), COALESCE(monitor_enabled,1), COALESCE(metadata,'{}'), created_at, COALESCE(updated_at,created_at)
+		 FROM assets WHERE target_id = ? AND NOT (COALESCE(source,'')='watch:scope' AND COALESCE(asset_type,'')='subdomain') ORDER BY created_at ASC`, id)
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -209,7 +209,7 @@ func (h *Handler) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		var monitor int
 		var createdRaw, updatedRaw string
 		if err := rows.Scan(&a.ID, &a.TargetID, &a.Name, &a.Value, &a.Kind, &a.AssetType, &a.Source, &a.SourceID,
-			&a.ApprovalStatus, &monitor, &a.Metadata, &createdRaw, &updatedRaw); err != nil {
+			&a.ApprovalStatus, &a.InitialImport, &monitor, &a.Metadata, &createdRaw, &updatedRaw); err != nil {
 			h.writeError(w, http.StatusInternalServerError, "scan asset row")
 			return
 		}
@@ -271,8 +271,8 @@ func (h *Handler) handleAddAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	aid := uuid.New().String()
 	if _, err := tx.ExecContext(r.Context(),
-		`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, monitor_enabled, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 'manual', 'approved', ?, CURRENT_TIMESTAMP)`,
+		`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, initial_import, monitor_enabled, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 'manual', 'approved', 0, ?, CURRENT_TIMESTAMP)`,
 		aid, id, strings.TrimSpace(req.Name), value, kind, assetType, monitorEnabled); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			h.writeError(w, http.StatusConflict, "that asset already exists on this target")
@@ -437,8 +437,8 @@ func (h *Handler) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	var approval, assetType string
-	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(approval_status,'approved'),COALESCE(asset_type,'domain') FROM assets WHERE id=? AND target_id=?`, aid, id).Scan(&approval, &assetType); err != nil {
+	var approval, assetType, source, sourceID string
+	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(approval_status,'approved'),COALESCE(asset_type,'domain'),COALESCE(source,''),COALESCE(source_id,'') FROM assets WHERE id=? AND target_id=?`, aid, id).Scan(&approval, &assetType, &source, &sourceID); err != nil {
 		if err == sql.ErrNoRows {
 			h.writeError(w, http.StatusNotFound, "asset not found")
 		} else {
@@ -476,8 +476,94 @@ func (h *Handler) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "failed to delete asset")
 		return
 	}
+	if strings.HasPrefix(source, "bounty:") && sourceID != "" && h.bounty != nil {
+		if err := h.bounty.RecordAssetDeletionDecision(r.Context(), id, sourceID); err != nil && h.logger != nil {
+			h.logger.Warn("failed to record asset deletion decision", "target_id", id, "source_id", sourceID, "error", err)
+		}
+	}
 	h.hub.Broadcast("target_updated", map[string]string{"id": id, "target_id": id})
 	h.writeSuccess(w, map[string]string{"message": "deleted"})
+}
+
+func splitExclusionPatterns(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// mutateTargetExclusion applies one add/remove inside a transaction so two
+// operators editing different rules cannot overwrite each other's list.
+func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, pattern string, add bool) {
+	id := mux.Vars(r)["id"]
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" || strings.ContainsAny(pattern, "\r\n") {
+		h.writeError(w, http.StatusBadRequest, "a single non-empty pattern is required")
+		return
+	}
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to update out-of-scope rules")
+		return
+	}
+	defer tx.Rollback()
+	var raw string
+	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(exclude_scope,'') FROM targets WHERE id=?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			h.writeError(w, http.StatusNotFound, "target not found")
+		} else {
+			h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+		}
+		return
+	}
+	list := splitExclusionPatterns(raw)
+	idx := -1
+	for i, p := range list {
+		if strings.EqualFold(p, pattern) {
+			idx = i
+			break
+		}
+	}
+	changed := false
+	if add && idx < 0 {
+		list = append(list, pattern)
+		changed = true
+	} else if !add && idx >= 0 {
+		list = append(list[:idx], list[idx+1:]...)
+		changed = true
+	}
+	if changed {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE targets SET exclude_scope=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, strings.Join(list, "\n"), id); err != nil {
+			h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
+		return
+	}
+	if changed {
+		h.hub.Broadcast("target_updated", map[string]string{"id": id, "target_id": id})
+	}
+	h.writeSuccess(w, map[string]any{"exclude_scope": strings.Join(list, "\n"), "changed": changed})
+}
+
+func (h *Handler) handleAddTargetExclusion(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Pattern string `json:"pattern"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	h.mutateTargetExclusion(w, r, req.Pattern, true)
+}
+
+func (h *Handler) handleRemoveTargetExclusion(w http.ResponseWriter, r *http.Request) {
+	h.mutateTargetExclusion(w, r, r.URL.Query().Get("pattern"), false)
 }
 
 // handleScanAsset starts a scan pinned to one approved asset. Historical
@@ -541,7 +627,7 @@ func (h *Handler) seedAssetsFromScope(targetID, scope string) {
 		seen[tok] = true
 		kind, _, _ := detectAssetKind(tok)
 		assetType := normalizeManualAssetType("", tok, kind)
-		_, _ = h.db.Exec(`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, monitor_enabled, updated_at) VALUES (?, ?, '', ?, ?, ?, 'manual', 'approved', 1, CURRENT_TIMESTAMP)
+		_, _ = h.db.Exec(`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, initial_import, monitor_enabled, updated_at) VALUES (?, ?, '', ?, ?, ?, 'manual', 'approved', 0, 1, CURRENT_TIMESTAMP)
 			ON CONFLICT(target_id, value) DO NOTHING`, uuid.New().String(), targetID, tok, kind, assetType)
 	}
 }

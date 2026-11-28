@@ -42,13 +42,12 @@ const TIME_FILTERS = [
   { id: '-1', label: 'Custom…' },
 ]
 
-type SourceFilter = '' | 'monitor' | 'watch' | 'watch_scope' | 'bounty' | 'alerts'
+type SourceFilter = '' | 'monitor' | 'watch' | 'bounty' | 'alerts'
 
 const SOURCE_FILTERS: { id: SourceFilter; label: string }[] = [
   { id: '', label: 'Any source' },
   { id: 'monitor', label: 'Deep monitor' },
   { id: 'watch', label: 'Watch round' },
-  { id: 'watch_scope', label: 'Watch scope' },
   { id: 'bounty', label: 'Program scope' },
   { id: 'alerts', label: 'System alerts' },
 ]
@@ -56,11 +55,9 @@ const SOURCE_FILTERS: { id: SourceFilter; label: string }[] = [
 const SOURCE_FILTER_LABELS: Record<Exclude<SourceFilter, ''>, string> = {
   monitor: 'Deep monitor',
   watch: 'Watch round',
-  watch_scope: 'Watch scope',
   bounty: 'Program scope',
   alerts: 'System alerts',
 }
-
 const STATUS_CLASS_FILTERS = [
   { id: '2', label: '2xx' },
   { id: '3', label: '3xx' },
@@ -251,7 +248,6 @@ function SourceBadge({ source }: { source: string }) {
   const map: Record<string, { label: string; className: string }> = {
     watch: { label: 'Watch', className: 'border-accent/50 bg-accent/10 text-accent' },
     monitor: { label: 'Deep', className: 'border-border text-text-muted' },
-    watch_scope: { label: 'Watch scope', className: 'border-severity-medium/40 bg-severity-medium/10 text-severity-medium' },
     bounty: { label: 'Bounty', className: 'border-severity-medium/40 bg-severity-medium/10 text-severity-medium' },
     notification: { label: 'Bell', className: 'border-severity-low/40 bg-severity-low/10 text-severity-low' },
   }

@@ -99,7 +99,7 @@ function matchesDefaultView(r: ChangeEntry): boolean {
     const newCode = r.new_status || parsed.newCode || 0
     return oldCode >= 100 && oldCode <= 599 && newCode >= 100 && newCode <= 599 && oldCode !== newCode
   }
-  if (r.source === 'bounty' || r.source === 'watch_scope') return true
+  if (r.source === 'bounty') return true
   if (r.source === 'notification' && r.change_type === 'new_host') return true
   return false
 }
@@ -127,7 +127,7 @@ function mockApi(opts?: { changes?: ChangeEntry[]; rounds?: WatchRound[] }) {
       let filtered = cats.length
         ? rows.filter(r => cats.some(c => {
           if (c === 'hosts') return r.change_type === 'new_subdomain' || r.change_type === 'new_host'
-          if (c === 'scope') return r.source === 'bounty' || r.source === 'watch_scope'
+          if (c === 'scope') return r.source === 'bounty'
           if (c === 'status') {
             if (r.source !== 'watch' && r.source !== 'monitor') return false
             if (r.change_type === 'redirect_change') return true

@@ -857,55 +857,6 @@ func TestParseChangesSince(t *testing.T) {
 	}
 }
 
-// Watch scope landings are their own feed origin. A landing keeps its original
-// event type, and a later loss of eligibility is a separate historical event.
-func TestChangesFeedIncludesWatchScopeHistory(t *testing.T) {
-	h, _ := newIsoHandler(t)
-	bob, err := h.auth.CreateUser("bob", "bobpassword", auth.RoleMember)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid, err := h.auth.Login("bob", "bobpassword")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.db.Exec(`INSERT INTO targets (id, domain, owner_id) VALUES ('t1','one.example',?)`, bob.ID)
-	for _, row := range []string{
-		`'ws-landed','t1','p1','a.example','landed','a1','{"task_id":"round-9"}','2026-05-01 00:00:00'`,
-		`'ws-lost','t1','p1','a.example','out_of_scope','a1','{"out_of_scope":1}','2026-05-02 00:00:00'`,
-	} {
-		stmt := `INSERT INTO watch_scope_events
-			(id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-			VALUES (` + row + `)`
-		if _, err := h.db.Exec(stmt); err != nil {
-			t.Fatalf("insert watch scope event: %v", err)
-		}
-	}
-
-	rec := serveChanges(t, h, sid, "/api/changes?target_id=t1&source=watch_scope", nil, h.handleListChanges)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		Data []ChangeEntry `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	types := map[string]ChangeEntry{}
-	for _, row := range resp.Data {
-		types[row.ID] = row
-	}
-	landed, ok := types["ws-landed"]
-	if !ok || landed.ChangeType != "scope_landed" || landed.Source != "watch_scope" || landed.TaskID != "round-9" {
-		t.Fatalf("landing = %+v, want watch_scope/scope_landed/round-9", landed)
-	}
-	lost, ok := types["ws-lost"]
-	if !ok || lost.ChangeType != "out_of_scope" {
-		t.Fatalf("loss = %+v, want out_of_scope", lost)
-	}
-}
-
 func TestChangesFeedReturnsNumericStatusColumns(t *testing.T) {
 	h, _ := newIsoHandler(t)
 	bob, err := h.auth.CreateUser("bob", "bobpassword", auth.RoleMember)
@@ -1038,8 +989,8 @@ func TestChangesDefaultViewSQLAndFiltering(t *testing.T) {
 			VALUES ('mc-page','t1','https://b.one.example','page_change','status=200 title=OK','status=403 title=Forbidden','medium',0,0,'2026-06-01 00:00:04')`, nil},
 		{`INSERT INTO bounty_scope_events (id,target_id,program_id,event_type,identifier,detected_at)
 			VALUES ('se-add','t1','p1','added','api.one.example','2026-06-01 00:00:05')`, nil},
-		{`INSERT INTO watch_scope_events (id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-			VALUES ('ws-oos','t1','p1','old.one.example','out_of_scope','a1','{}','2026-06-01 00:00:06')`, nil},
+		{`INSERT INTO bounty_scope_events (id,target_id,program_id,event_type,identifier,detected_at)
+			VALUES ('se-rem','t1','p1','removed','old.one.example','2026-06-01 00:00:06')`, nil},
 		{`INSERT INTO notifications (id,target_id,type,title,body,metadata,created_at)
 			VALUES ('n-host-deep','t1','new_host','New host','deep.one.example','{"source":"monitor"}','2026-06-01 00:00:07')`, nil},
 		// Excluded from default_view on t1:
@@ -1072,7 +1023,7 @@ func TestChangesDefaultViewSQLAndFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := idsOf(env.Data)
-	wantGlobal := []string{"wc-sub", "wc-status", "mc-http", "mc-page", "se-add", "ws-oos", "n-host-deep", "wc-t2"}
+	wantGlobal := []string{"wc-sub", "wc-status", "mc-http", "mc-page", "se-add", "se-rem", "n-host-deep", "wc-t2"}
 	if len(got) != len(wantGlobal) || env.Total != len(wantGlobal) {
 		t.Fatalf("global default_view ids=%v total=%d, want %v", got, env.Total, wantGlobal)
 	}
@@ -1324,8 +1275,8 @@ func TestChangesCategoryHostsAndScope(t *testing.T) {
 			VALUES ('n-host','t1','new_host','New host','deep.one.example','{"source":"monitor"}','2026-06-01 00:00:02')`, nil},
 		{`INSERT INTO bounty_scope_events (id,target_id,program_id,event_type,identifier,detected_at)
 			VALUES ('se-bounty','t1','p1','added','api.one.example','2026-06-01 00:00:03')`, nil},
-		{`INSERT INTO watch_scope_events (id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-			VALUES ('ws-scope','t1','p1','old.one.example','landed','a1','{}','2026-06-01 00:00:04')`, nil},
+		{`INSERT INTO bounty_scope_events (id,target_id,program_id,event_type,identifier,detected_at)
+			VALUES ('se-bounty-removed','t1','p1','removed','old.one.example','2026-06-01 00:00:04')`, nil},
 		{`INSERT INTO monitoring_changes (id,target_id,url,change_type,old_value,new_value,severity,old_status,new_status,detected_at)
 			VALUES ('mc-http','t1','https://one.example','http_change','status=403 title=Forbidden','status=200 title=OK','high',403,200,'2026-06-01 00:00:05')`, nil},
 	} {
@@ -1349,9 +1300,9 @@ func TestChangesCategoryHostsAndScope(t *testing.T) {
 			want: map[string]bool{"wc-host": true, "n-host": true},
 		},
 		{
-			name: "category=scope returns bounty and watch_scope only",
+			name: "category=scope returns bounty only",
 			path: "/api/changes?category=scope",
-			want: map[string]bool{"se-bounty": true, "ws-scope": true},
+			want: map[string]bool{"se-bounty": true, "se-bounty-removed": true},
 		},
 		{
 			name: "category=hosts,http combines virtual and standard categories with OR",
@@ -1408,7 +1359,7 @@ func TestChangesCategoryHostsAndScope(t *testing.T) {
 				t.Errorf("expected %s to be marked seen, got seen=%v", id, seen)
 			}
 		}
-		for _, id := range []string{"mc-http", "se-bounty", "ws-scope"} {
+		for _, id := range []string{"mc-http", "se-bounty", "se-bounty-removed"} {
 			if seen[id] {
 				t.Errorf("expected %s to remain unseen, got seen=%v", id, seen)
 			}
@@ -1670,58 +1621,4 @@ func TestChangesVirtualCategoriesStatusTitleContentAndPrefixParsing(t *testing.T
 			}
 		}
 	})
-}
-
-func TestListChangesExcludesRound1WatchScopeBaselineAndHandlesMalformedMetadata(t *testing.T) {
-	h, adminID := newIsoHandler(t)
-	if _, err := h.db.Exec(`INSERT INTO targets (id, domain, owner_id) VALUES ('t1','one.example',?)`, adminID); err != nil {
-		t.Fatal(err)
-	}
-	rows := []string{
-		`INSERT INTO watch_scope_events (id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-		 VALUES ('wse-r1','t1','p1','r1.one.example','landed','a1','{"task_id":"task-r1","baseline":true}','2026-03-01 00:00:00')`,
-		`INSERT INTO watch_scope_events (id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-		 VALUES ('wse-r2','t1','p1','r2.one.example','landed','a2','{"task_id":"task-r2"}','2026-03-02 00:00:00')`,
-		`INSERT INTO watch_scope_events (id,target_id,program_id,identifier,event_type,asset_id,metadata,detected_at)
-		 VALUES ('wse-bad','t1','p1','bad.one.example','re_eligible','a3','{not-valid-json','2026-03-03 00:00:00')`,
-	}
-	for _, stmt := range rows {
-		if _, err := h.db.Exec(stmt); err != nil {
-			t.Fatalf("insert failed: %v", err)
-		}
-	}
-	sid, err := h.auth.Login("admin", config.DefaultAdminPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rec := serveChanges(t, h, sid, "/api/changes?default_view=1", nil, h.handleListChanges)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var env changesEnvelope
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	got := map[string]ChangeEntry{}
-	for _, e := range env.Data {
-		got[e.ID] = e
-	}
-	if _, found := got["wse-r1"]; found {
-		t.Errorf("baseline row wse-r1 must be excluded from /api/changes?default_view=1")
-	}
-	r2, ok := got["wse-r2"]
-	if !ok {
-		t.Fatalf("expected round-2 row wse-r2 in /api/changes?default_view=1, got %+v", env.Data)
-	}
-	if r2.TaskID != "task-r2" {
-		t.Errorf("wse-r2 TaskID = %q, want task-r2", r2.TaskID)
-	}
-	bad, ok := got["wse-bad"]
-	if !ok {
-		t.Fatalf("expected malformed-metadata non-baseline row wse-bad, got %+v", env.Data)
-	}
-	if bad.TaskID != "" {
-		t.Errorf("wse-bad TaskID = %q, want empty", bad.TaskID)
-	}
 }
