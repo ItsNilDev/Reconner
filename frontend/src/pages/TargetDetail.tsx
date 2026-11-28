@@ -571,6 +571,8 @@ export default function TargetDetail() {
   const [programNames, setProgramNames] = useState<Record<string, string>>({})
   const [revisions, setRevisions] = useState<ProgramRevision[]>([])
   const [hasLinkedProgram, setHasLinkedProgram] = useState(false)
+  const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
   const [eventBusy, setEventBusy] = useState<string | null>(null)
   const [evidence, setEvidence] = useState<{ id: string; url: string; type: string } | null>(null)
   const [isScanning, setIsScanning] = useState(false)
@@ -671,13 +673,27 @@ export default function TargetDetail() {
   const loadBountyHistory = useCallback(() => {
     if (!id) return
     const reqId = id
-    bountyApi.targetHistory(reqId).then(res => {
+    bountyApi.targetHistory(reqId, { limit: 50, offset: 0 }).then(res => {
       if (reqId !== activeIdRef.current) return
-      setRevisions(res?.revisions || [])
+      const rows = res?.revisions || []
+      setRevisions(rows)
       setScopeEvents(res?.events || [])
       setHasLinkedProgram(Boolean(res?.has_linked_program))
+      setHistoryHasMore(rows.length >= 50)
     }).catch(() => {})
   }, [id])
+
+  const loadMoreBountyHistory = () => {
+    if (!id || historyLoadingMore || !historyHasMore) return
+    setHistoryLoadingMore(true)
+    const offset = revisions.length
+    bountyApi.targetHistory(id, { limit: 50, offset }).then(res => {
+      if (id !== activeIdRef.current) return
+      const rows = res?.revisions || []
+      setRevisions(prev => [...prev, ...rows.filter(r => !prev.some(p => p.id === r.id))])
+      setHistoryHasMore(rows.length >= 50)
+    }).catch(() => {}).finally(() => setHistoryLoadingMore(false))
+  }
 
   useEffect(() => {
     if (!id) return
@@ -852,6 +868,19 @@ export default function TargetDetail() {
       findingRefreshTimerRef.current = setTimeout(() => loadTab(tab), 1200)
     })
   }, [id, tab])
+
+  // Declared before the scope-event effect below: effects registered during
+  // the first render must be able to call it even though the component bails
+  // out early while loading.
+  const refreshTargetAfterExclusion = () => {
+    if (!id) return
+    const seq = ++exclusionSeqRef.current
+    targetsApi.get(id)
+      .then(next => {
+        if (seq === exclusionSeqRef.current && id === activeIdRef.current) setTarget(next)
+      })
+      .catch(() => {})
+  }
 
   // The review panel is outside the Changes tab, so its data must refresh on
   // scope events even when another tab is open (B16). The Changes tab itself is
@@ -1426,16 +1455,6 @@ export default function TargetDetail() {
     })
   }
 
-  const refreshTargetAfterExclusion = () => {
-    if (!id) return
-    const seq = ++exclusionSeqRef.current
-    targetsApi.get(id)
-      .then(next => {
-        if (seq === exclusionSeqRef.current && id === activeIdRef.current) setTarget(next)
-      })
-      .catch(() => {})
-  }
-
   const addExclusion = async () => {
     const pattern = newExclusion.trim()
     if (!pattern || !id) return
@@ -1698,6 +1717,9 @@ export default function TargetDetail() {
             watchOnly={Boolean(target.watch_only)}
             eventBusy={eventBusy}
             onResolveEvent={resolveScopeEvent}
+            hasMore={historyHasMore}
+            loadingMore={historyLoadingMore}
+            onLoadMore={loadMoreBountyHistory}
           />
         </div>
       )}

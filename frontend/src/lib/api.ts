@@ -244,8 +244,18 @@ export const bounty = {
   events: (targetId: string) => req<BountyScopeEvent[]>(`/targets/${targetId}/bounty-events`),
   resolveEvent: (targetId: string, eventId: string, decision: 'approve' | 'reject') =>
     req<{ status: string }>(`/targets/${targetId}/bounty-events/${eventId}`, { method: 'POST', body: JSON.stringify({ decision }) }),
-  programHistory: (programId: string) => req<ProgramRevision[]>(`/bounty/programs/${programId}/history`),
-  targetHistory: (targetId: string) => req<TargetBountyHistory>(`/targets/${targetId}/bounty-history`),
+  programHistory: (programId: string, paging?: { limit?: number; offset?: number }) => {
+    const q = new URLSearchParams()
+    if (paging?.limit) q.set('limit', String(paging.limit))
+    if (paging?.offset) q.set('offset', String(paging.offset))
+    return req<ProgramRevision[]>(`/bounty/programs/${programId}/history${q.toString() ? `?${q}` : ''}`)
+  },
+  targetHistory: (targetId: string, paging?: { limit?: number; offset?: number }) => {
+    const q = new URLSearchParams()
+    if (paging?.limit) q.set('limit', String(paging.limit))
+    if (paging?.offset) q.set('offset', String(paging.offset))
+    return req<TargetBountyHistory>(`/targets/${targetId}/bounty-history${q.toString() ? `?${q}` : ''}`)
+  },
   favorites: () => req<Record<string, BountyFavorite>>('/bounty/favorites'),
   setFavorite: (programId: string, autoScanPolicy: string, watchIntervalHours?: number) =>
     req<{ status: string }>(`/bounty/programs/${programId}/favorite`, { method: 'POST', body: JSON.stringify({ auto_scan_policy: autoScanPolicy, watch_interval_hours: watchIntervalHours }) }),

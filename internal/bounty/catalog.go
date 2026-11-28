@@ -589,12 +589,13 @@ type ScopeEvent struct {
 	OldJSON        string     `json:"old_json"`
 	NewJSON        string     `json:"new_json"`
 	Status         string     `json:"status"`
+	DecisionSource string     `json:"decision_source,omitempty"`
 	DetectedAt     time.Time  `json:"detected_at"`
 	ResolvedAt     *time.Time `json:"resolved_at"`
 }
 
 func (s *Service) ListScopeEvents(ctx context.Context, targetID string) ([]ScopeEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT e.id,e.target_id,e.program_id,COALESCE(e.program_asset_id,''),e.event_type,e.identifier,e.old_json,e.new_json,e.status,e.detected_at,e.resolved_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT e.id,e.target_id,e.program_id,COALESCE(e.program_asset_id,''),e.event_type,e.identifier,e.old_json,e.new_json,e.status,COALESCE(e.decision_source,''),e.detected_at,e.resolved_at,
 		COALESCE(b.asset_type,''),COALESCE(b.identifier,'')
 		FROM bounty_scope_events e
 		LEFT JOIN bounty_program_assets b ON b.id = e.program_asset_id
@@ -608,7 +609,7 @@ func (s *Service) ListScopeEvents(ctx context.Context, targetID string) ([]Scope
 		var e ScopeEvent
 		var resolved sql.NullTime
 		var assetType, assetIdentifier string
-		if err := rows.Scan(&e.ID, &e.TargetID, &e.ProgramID, &e.ProgramAssetID, &e.EventType, &e.Identifier, &e.OldJSON, &e.NewJSON, &e.Status, &e.DetectedAt, &resolved, &assetType, &assetIdentifier); err != nil {
+		if err := rows.Scan(&e.ID, &e.TargetID, &e.ProgramID, &e.ProgramAssetID, &e.EventType, &e.Identifier, &e.OldJSON, &e.NewJSON, &e.Status, &e.DecisionSource, &e.DetectedAt, &resolved, &assetType, &assetIdentifier); err != nil {
 			return nil, err
 		}
 		// Hide old events for app listings and prose notes. Keep events whose
@@ -913,9 +914,14 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 		if !assetutil.IsTrackableScopeAsset(a.AssetType, a.Identifier) {
 			continue
 		}
-		// Operator dismissals are durable and identifier-keyed: they apply to
-		// additions, modifications and suspended reactivations on both tiers.
-		if s.hasRejectDecision(ctx, targetID, p.ID, a.Identifier) {
+		// Operator dismissals are durable: a rejected addition (or a deleted
+		// asset) must not be resurrected. A rejected *modification* must not
+		// suspend an already-approved asset, so keep that row in current and
+		// skip only its metadata update.
+		if s.hasRejectDecision(ctx, targetID, p.ID, a.Identifier, a.ID) {
+			if old, ok := existing[a.ID]; ok && old.Status == "approved" {
+				current[a.ID] = a
+			}
 			continue
 		}
 		if a.Active && a.InScope && a.EligibleSubmission {
@@ -1053,6 +1059,25 @@ func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID strin
 		"instruction":     a.Instruction,
 		"decision_source": "auto",
 	})
+	// Never re-own an asset that belongs to the operator or another program.
+	// Those rows stay untouched and the change is queued for review instead.
+	var existingSource string
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(source,'') FROM assets WHERE target_id=? AND value=?`, targetID, a.Identifier).Scan(&existingSource)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	ownedSource := "bounty:" + p.Provider
+	if existingSource != "" && existingSource != ownedSource && existingSource != "watch:scope" {
+		_, err = tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
+			id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash)
+			SELECT ?,?,?,?,'added',?,'{}',?, 'pending',?,?
+			WHERE NOT EXISTS (SELECT 1 FROM bounty_scope_events WHERE target_id=? AND program_asset_id=? AND event_type='added' AND status='pending')`,
+			uuid.New().String(), targetID, p.ID, a.ID, a.Identifier, newJSON, fingerprint, a.RawHash, targetID, a.ID)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO assets(
 		id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?, 'approved',0,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
@@ -1067,7 +1092,7 @@ func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID strin
 			metadata=excluded.metadata,
 			created_at=assets.created_at,
 			updated_at=CURRENT_TIMESTAMP
-		WHERE assets.source <> 'watch:scope'`,
+		WHERE assets.source = excluded.source`,
 		uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
 		"bounty:"+p.Provider, a.ID, string(metaJSON))
 	if err != nil {
@@ -1094,8 +1119,8 @@ func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID strin
 	}
 	eventID := uuid.New().String()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
-		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,detected_at,resolved_at)
-		VALUES(?,?,?,?,?,?, '{}', ?, 'approved', ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,decision_source,detected_at,resolved_at)
+		VALUES(?,?,?,?,?,?, '{}', ?, 'approved', ?, ?, 'auto', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
 		eventID, targetID, p.ID, a.ID, "added", a.Identifier, newJSON, fingerprint, a.RawHash); err != nil {
 		return err
 	}
@@ -1171,8 +1196,8 @@ func (s *Service) autoApproveBreadthModification(ctx context.Context, targetID s
 	}
 	eventID := uuid.New().String()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
-		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,detected_at,resolved_at)
-		VALUES(?,?,?,?,?,?,?,?,'approved',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,decision_source,detected_at,resolved_at)
+		VALUES(?,?,?,?,?,?,?,?,'approved',?,?,'auto',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
 		eventID, targetID, p.ID, a.ID, "modified", a.Identifier, oldJSON, newJSON, fingerprint, a.RawHash); err != nil {
 		return err
 	}
@@ -1265,14 +1290,15 @@ func scopeDecisionKey(identifier string) string {
 // hasRejectDecision reports whether the operator rejected this identifier for
 // the target/program. Breadth auto-approval must honour it for additions,
 // modifications and suspended reactivations alike.
-func (s *Service) hasRejectDecision(ctx context.Context, targetID, programID, identifier string) bool {
-	if strings.TrimSpace(identifier) == "" {
+func (s *Service) hasRejectDecision(ctx context.Context, targetID, programID, identifier, sourceID string) bool {
+	if strings.TrimSpace(identifier) == "" && sourceID == "" {
 		return false
 	}
 	var n int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_scope_decisions
-		WHERE target_id=? AND program_id=? AND LOWER(identifier)=LOWER(?) AND decision='reject'`,
-		targetID, programID, strings.TrimSpace(identifier)).Scan(&n)
+		WHERE target_id=? AND program_id=? AND decision='reject' AND event_type='added'
+		  AND (LOWER(identifier)=LOWER(?) OR (program_asset_id<>'' AND program_asset_id=?))`,
+		targetID, programID, strings.TrimSpace(identifier), sourceID).Scan(&n)
 	return n > 0
 }
 
@@ -1297,9 +1323,10 @@ func (s *Service) createScopeEvent(ctx context.Context, targetID, programID, ass
 	if decided > 0 {
 		return false
 	}
-	// A rejected identifier stays rejected even when upstream metadata changes
-	// produce a different event fingerprint.
-	if s.hasRejectDecision(ctx, targetID, programID, identifier) {
+	// A rejected addition/deletion stays rejected even when upstream metadata
+	// changes produce a different event fingerprint. Rejected modifications
+	// are fingerprint-scoped so they do not suppress later edits.
+	if eventType == "added" && s.hasRejectDecision(ctx, targetID, programID, identifier, assetID) {
 		return false
 	}
 	// A newer proposal supersedes an older pending one instead of being hidden
@@ -1444,7 +1471,7 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 	if decision == "approve" {
 		resolved = "approved"
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status=?,resolved_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`, resolved, eventID, targetID)
+	_, err = tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status=?,decision_source=CASE WHEN ?='approved' THEN 'manual' ELSE decision_source END,resolved_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`, resolved, resolved, eventID, targetID)
 	if err != nil {
 		return err
 	}

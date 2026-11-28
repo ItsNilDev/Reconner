@@ -13,6 +13,9 @@ export interface ProgramHistoryProps {
   eventBusy?: string | null
   onResolveEvent?: (event: BountyScopeEvent, decision: 'approve' | 'reject') => void
   emptyMessage?: string
+  onLoadMore?: () => void
+  loadingMore?: boolean
+  hasMore?: boolean
 }
 
 function fmtDateTime(value: string): string {
@@ -72,9 +75,10 @@ function eventPriority(ev: BountyScopeEvent): number {
 }
 
 function EventStatusBadge({ event }: { event: BountyScopeEvent }) {
-  // No decision-source field exists on scope events, so never claim "auto" here:
-  // an operator-approved breadth event looks identical to an auto-approved one.
   if (event.status === 'pending') return <Badge variant="medium">Pending</Badge>
+  if (event.status === 'approved' && event.decision_source === 'auto') {
+    return <Badge variant="low">Auto-approved</Badge>
+  }
   if (event.status === 'approved') return <Badge variant="low">Approved</Badge>
   if (event.status === 'rejected') return <Badge variant="neutral">Dismissed</Badge>
   return <Badge variant="neutral">{scopeReviewLabel(event.status) || event.status}</Badge>
@@ -122,6 +126,9 @@ export function ProgramHistory({
   eventBusy = null,
   onResolveEvent,
   emptyMessage = 'No program scope revisions recorded yet.',
+  onLoadMore,
+  loadingMore = false,
+  hasMore = false,
 }: ProgramHistoryProps) {
   const [filterMode, setFilterMode] = useState<'all' | 'pending'>('all')
 
@@ -406,6 +413,13 @@ export function ProgramHistory({
               </div>
             )
           })}
+        </div>
+      )}
+      {hasMore && onLoadMore && (
+        <div className="flex justify-center pt-1">
+          <Button size="sm" variant="ghost" loading={loadingMore} onClick={onLoadMore}>
+            Load older revisions
+          </Button>
         </div>
       )}
     </div>

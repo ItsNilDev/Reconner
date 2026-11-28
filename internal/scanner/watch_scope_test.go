@@ -376,11 +376,11 @@ func TestCleanupWatchScopeAssetsMigration(t *testing.T) {
 		t.Fatalf("manual asset source = %q (err=%v), want manual", manSource, err)
 	}
 
-	var eventCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM watch_scope_events`).Scan(&eventCount); err != nil {
+	var eventCount, archivedCount int
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(archived),0) FROM watch_scope_events`).Scan(&eventCount, &archivedCount); err != nil {
 		t.Fatal(err)
 	}
-	if eventCount != 0 {
-		t.Fatalf("watch_scope_events count = %d, want 0", eventCount)
+	if eventCount != 1 || archivedCount != 1 {
+		t.Fatalf("watch_scope_events count=%d archived=%d, want 1 archived row", eventCount, archivedCount)
 	}
 }

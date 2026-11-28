@@ -316,7 +316,9 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 		filters = append(filters, `x.severity=?`)
 		filterArgs = append(filterArgs, v)
 	}
-	if v := q.Get("source"); v != "" {
+	if v := q.Get("source"); v != "" && v != "watch_scope" {
+		// Legacy watch-scope bookmarks no longer have a matching source; show
+		// all history instead of an empty feed.
 		filters = append(filters, `x.source=?`)
 		filterArgs = append(filterArgs, v)
 	}

@@ -43,7 +43,7 @@ func TestPruneWatchKeepsLogsOfActiveTasks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.cfg = &config.Config{WatchRowsRetentionDays: 1, WatchScopeEventsRetentionDays: 1}
+	s.cfg = &config.Config{WatchRowsRetentionDays: 1}
 	s.pruneWatchGlobalHistory()
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_logs WHERE task_id='active'`).Scan(&count); err != nil {
@@ -76,7 +76,7 @@ func TestPruneWatchKeepsRowsOfPausedTargets(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO http_services(id,target_id,url,source,last_seen) VALUES('hs','paused','https://a.test','probe',?)`, old); err != nil {
 		t.Fatal(err)
 	}
-	s.cfg = &config.Config{WatchRowsRetentionDays: 1, WatchScopeEventsRetentionDays: 1}
+	s.cfg = &config.Config{WatchRowsRetentionDays: 1}
 	s.pruneWatchTargetRows()
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subdomains WHERE target_id='paused'`).Scan(&count); err != nil {
@@ -107,7 +107,7 @@ func TestPruneWatchGlobalHistoryWithNoWatchOnlyTargets(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO task_logs(task_id,message,created_at) VALUES('old','done',?)`, old); err != nil {
 		t.Fatal(err)
 	}
-	s.cfg = &config.Config{WatchRowsRetentionDays: 1, WatchScopeEventsRetentionDays: 1}
+	s.cfg = &config.Config{WatchRowsRetentionDays: 1}
 	s.pruneWatchGlobalHistory()
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE id='old'`).Scan(&count); err != nil {
@@ -133,7 +133,7 @@ func TestPruneOrphanObservationBaselines(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO http_services(id,target_id,url,source,last_seen) VALUES('hs','t1','https://live.test/','seed',?)`, old); err != nil {
 		t.Fatal(err)
 	}
-	s.cfg = &config.Config{WatchRowsRetentionDays: 1, WatchScopeEventsRetentionDays: 1}
+	s.cfg = &config.Config{WatchRowsRetentionDays: 1}
 	s.pruneWatchTargetRows()
 	var count int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM http_observation_baselines`).Scan(&count); err != nil {

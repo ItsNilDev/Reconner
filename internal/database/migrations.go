@@ -227,6 +227,7 @@ func RunMigrations(db *DB) error {
 		// initial_import=0 explicitly.
 		alterAssetsAddInitialImport,
 		alterWatchScopeEventsAddArchived,
+		alterBountyScopeEventsAddDecisionSource,
 	}
 
 	for i, m := range migrations {
@@ -2455,6 +2456,8 @@ const alterAssetsAddInitialImport = `ALTER TABLE assets ADD COLUMN initial_impor
 // feed the changes stream. A column (rather than DELETE) keeps the trail
 // recoverable and avoids orphaning change_seen rows.
 const alterWatchScopeEventsAddArchived = `ALTER TABLE watch_scope_events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`
+
+const alterBountyScopeEventsAddDecisionSource = `ALTER TABLE bounty_scope_events ADD COLUMN decision_source TEXT NOT NULL DEFAULT '';`
 
 const createBountyProgramRevisionsTable = `
 CREATE TABLE IF NOT EXISTS bounty_program_revisions (

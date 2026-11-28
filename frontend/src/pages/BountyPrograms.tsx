@@ -56,6 +56,8 @@ export default function BountyPrograms() {
   const [assetSearch, setAssetSearch] = useState('')
   const [historyRevisions, setHistoryRevisions] = useState<ProgramRevision[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [paidOnly, setPaidOnly] = useState(false)
   const [assetLimit, setAssetLimit] = useState(100)
@@ -137,12 +139,31 @@ export default function BountyPrograms() {
     const progId = detail.id
     let active = true
     setHistoryLoading(true)
-    bountyApi.programHistory(progId)
-      .then(revs => { if (active) setHistoryRevisions(revs || []) })
+    bountyApi.programHistory(progId, { limit: 50, offset: 0 })
+      .then(revs => {
+        if (!active) return
+        setHistoryRevisions(revs || [])
+        setHistoryHasMore((revs || []).length >= 50)
+      })
       .catch(e => { if (active) addToast('error', e instanceof Error ? e.message : 'Could not load program history') })
       .finally(() => { if (active) setHistoryLoading(false) })
     return () => { active = false }
   }, [detail?.id, detailTab])
+
+  const loadMoreProgramHistory = () => {
+    if (!detail?.id || historyLoadingMore || !historyHasMore) return
+    setHistoryLoadingMore(true)
+    const progId = detail.id
+    bountyApi.programHistory(progId, { limit: 50, offset: historyRevisions.length })
+      .then(revs => {
+        if (detail?.id !== progId) return
+        const rows = revs || []
+        setHistoryRevisions(prev => [...prev, ...rows.filter(r => !prev.some(p => p.id === r.id))])
+        setHistoryHasMore(rows.length >= 50)
+      })
+      .catch(e => addToast('error', e instanceof Error ? e.message : 'Could not load more program history'))
+      .finally(() => setHistoryLoadingMore(false))
+  }
   const toggleProgramSelected = (id: string) => setProgramSelected(prev => {
     const next = new Set(prev)
     if (next.has(id)) next.delete(id)
@@ -505,6 +526,9 @@ export default function BountyPrograms() {
                   revisions={historyRevisions}
                   loading={historyLoading}
                   emptyMessage="No scope revisions recorded for this program yet."
+                  hasMore={historyHasMore}
+                  loadingMore={historyLoadingMore}
+                  onLoadMore={loadMoreProgramHistory}
                 />
                 <div className="flex justify-end"><Button variant="secondary" onClick={() => setDetail(null)}>Close</Button></div>
               </div>

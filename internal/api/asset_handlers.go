@@ -510,8 +510,8 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer tx.Rollback()
-	var raw string
-	if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(exclude_scope,'') FROM targets WHERE id=?`, id).Scan(&raw); err != nil {
+	var exists int
+	if err := tx.QueryRowContext(r.Context(), `SELECT 1 FROM targets WHERE id=?`, id).Scan(&exists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			h.writeError(w, http.StatusNotFound, "target not found")
 		} else {
@@ -519,7 +519,27 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 		}
 		return
 	}
-	list := splitExclusionPatterns(raw)
+	rows, err := tx.QueryContext(r.Context(), `SELECT pattern FROM target_exclusions WHERE target_id=? AND source='manual' ORDER BY created_at, rowid`, id)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+		return
+	}
+	var list []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			rows.Close()
+			h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+			return
+		}
+		list = append(list, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+		return
+	}
+	rows.Close()
 	idx := -1
 	for i, p := range list {
 		if strings.EqualFold(p, pattern) {
@@ -536,7 +556,7 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 		changed = true
 	}
 	if changed {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE targets SET exclude_scope=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, strings.Join(list, "\n"), id); err != nil {
+		if err := scanner.ReplaceManualExclusionsTx(r.Context(), tx, id, strings.Join(list, "\n")); err != nil {
 			h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
 			return
 		}

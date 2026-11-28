@@ -105,6 +105,7 @@ export interface BountyScopeEvent {
   old_json: string
   new_json: string
   status: 'pending' | 'approved' | 'rejected' | 'superseded'
+  decision_source?: 'auto' | 'manual' | ''
   detected_at: string
   resolved_at: string | null
 }
