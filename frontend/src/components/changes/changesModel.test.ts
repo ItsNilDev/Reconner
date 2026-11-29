@@ -16,6 +16,7 @@ describe('categoryForChangeType', () => {
     expect(categoryForChangeType('status_change')).toBe('http')
     expect(categoryForChangeType('page_change')).toBe('http')
     expect(categoryForChangeType('new_subdomain')).toBe('assets')
+    expect(categoryForChangeType('scope_added')).toBe('assets')
     expect(categoryForChangeType('scope_landed')).toBe('assets')
     expect(categoryForChangeType('scope_modified')).toBe('assets')
     expect(categoryForChangeType('scope_removed')).toBe('assets')
@@ -193,7 +194,9 @@ describe('inlineDiffPieces', () => {
 })
 
 describe('scope event recognition', () => {
-  it('recognizes re-eligible and out-of-scope watch events', () => {
+  it('recognizes scope_added, legacy scope_landed, re-eligible, and out-of-scope events', () => {
+    expect(isScopeEvent({ change_type: 'scope_added' })).toBe(true)
+    expect(isScopeEvent({ change_type: 'scope_landed' })).toBe(true)
     expect(isScopeEvent({ change_type: 'scope_re_eligible' })).toBe(true)
     expect(isScopeEvent({ change_type: 'out_of_scope' })).toBe(true)
   })
@@ -206,5 +209,6 @@ describe('scopeEventSummary', () => {
     expect(scopeEventSummary({ ...base, source: 'bounty', scope_status: 'superseded', program_id: 'p1' })).toContain('Proposal superseded.')
     expect(scopeEventSummary({ ...base, source: 'notification', program_id: 'p1' })).toContain('Host landed.')
     expect(scopeEventSummary({ change_type: 'out_of_scope', url: 'api.example.test' })).toContain('Removed from eligible scope.')
+    expect(scopeEventSummary({ change_type: 'scope_added', source: 'bounty', url: 'api.example.test', program_id: 'p1' })).toBe('api.example.test · p1 · Added to program scope.')
   })
 })

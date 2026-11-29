@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
@@ -336,13 +337,18 @@ func TestCleanupWatchScopeAssetsMigration(t *testing.T) {
 	if revIdxCount != 1 {
 		t.Fatalf("idx_bounty_program_revisions_prog_time count = %d, want 1", revIdxCount)
 	}
-
 	for _, stmt := range []string{
-		`INSERT INTO targets(id, domain, watch_only) VALUES('t-mig', 'mig.test', 1)`,
-		`INSERT INTO assets(id, target_id, name, value, kind, asset_type, source, approval_status) VALUES
-			('a-url', 't-mig', 'Promoted URL', 'https://app.mig.test', 'web', 'url', 'watch:scope', 'approved'),
-			('a-sub', 't-mig', 'Landed Sub', 'sub.mig.test', 'web', 'subdomain', 'watch:scope', 'approved'),
-			('a-man', 't-mig', 'Manual Domain', 'mig.test', 'web', 'domain', 'manual', 'approved')`,
+		`INSERT INTO targets(id, domain, watch_only) VALUES
+			('t-mig', 'mig.test', 1),
+			('t-only-sub', 'onlysub.test', 1)`,
+		`INSERT INTO assets(id, target_id, name, value, kind, asset_type, source, source_id, approval_status, metadata, created_at) VALUES
+			('a-url', 't-mig', 'Promoted URL', 'https://app.mig.test', 'web', 'url', 'watch:scope', 'src-url', 'approved', '{"note":"keep"}', '2026-01-01 00:00:00'),
+			('a-url-empty', 't-mig', 'Promoted URL Empty Meta', 'https://empty.mig.test', 'web', 'url', 'watch:scope', 'src-url-2', 'approved', '', '2026-01-01 00:00:01'),
+			('a-dom', 't-mig', 'Landed Domain', 'dom.mig.test', 'web', 'domain', 'watch:scope', 'src-dom', 'approved', '{}', '2026-01-01 00:00:02'),
+			('a-sub', 't-mig', 'Landed Sub', 'sub.mig.test', 'web', 'subdomain', 'watch:scope', 'src-sub', 'approved', '{}', '2026-01-01 00:00:03'),
+			('a-man', 't-mig', 'Manual Domain', 'mig.test', 'web', 'domain', 'manual', '', 'approved', '{}', '2026-01-01 00:00:00'),
+			('a-only-old', 't-only-sub', 'Oldest Watch Sub', 'old.onlysub.test', 'web', 'subdomain', 'watch:scope', 'src-only-1', 'approved', '{}', '2026-01-01 00:00:00'),
+			('a-only-new', 't-only-sub', 'Newer Watch Sub', 'new.onlysub.test', 'web', 'subdomain', 'watch:scope', 'src-only-2', 'approved', '{}', '2026-01-02 00:00:00')`,
 		`INSERT INTO watch_scope_events(id, target_id, identifier, event_type, announced)
 			VALUES('wse-1', 't-mig', 'sub.mig.test', 'landed', 0)`,
 	} {
@@ -354,13 +360,43 @@ func TestCleanupWatchScopeAssetsMigration(t *testing.T) {
 	if err := database.RunMigrations(db); err != nil {
 		t.Fatalf("re-running RunMigrations failed: %v", err)
 	}
-
-	var urlSource string
-	if err := db.QueryRow(`SELECT source FROM assets WHERE id='a-url'`).Scan(&urlSource); err != nil {
-		t.Fatalf("expected promoted URL asset to remain: %v", err)
+	// Re-run once more to confirm cleanup idempotency.
+	if err := database.RunMigrations(db); err != nil {
+		t.Fatalf("third RunMigrations failed: %v", err)
 	}
-	if urlSource != "manual" {
-		t.Fatalf("promoted URL asset source = %q, want manual", urlSource)
+
+	for _, tc := range []struct {
+		id       string
+		wantNote string
+	}{
+		{id: "a-url", wantNote: "keep"},
+		{id: "a-url-empty"},
+	} {
+		var source, sourceID, metaRaw string
+		if err := db.QueryRow(`SELECT source, COALESCE(source_id,''), COALESCE(metadata,'') FROM assets WHERE id=?`, tc.id).Scan(&source, &sourceID, &metaRaw); err != nil {
+			t.Fatalf("expected promoted URL asset %s to remain: %v", tc.id, err)
+		}
+		if source != "manual" || sourceID != "" {
+			t.Fatalf("%s source=%q source_id=%q, want manual / empty", tc.id, source, sourceID)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil {
+			t.Fatalf("%s invalid metadata JSON %q: %v", tc.id, metaRaw, err)
+		}
+		if meta["decision_source"] != "promoted" {
+			t.Fatalf("%s metadata decision_source=%v, want promoted (raw=%s)", tc.id, meta["decision_source"], metaRaw)
+		}
+		if tc.wantNote != "" && meta["note"] != tc.wantNote {
+			t.Fatalf("%s metadata note=%v, want %q", tc.id, meta["note"], tc.wantNote)
+		}
+	}
+
+	var domSource, domSourceID, domType string
+	if err := db.QueryRow(`SELECT source, COALESCE(source_id,''), asset_type FROM assets WHERE id='a-dom'`).Scan(&domSource, &domSourceID, &domType); err != nil {
+		t.Fatalf("expected watch:scope domain asset to remain: %v", err)
+	}
+	if domSource != "manual" || domSourceID != "" || domType != "domain" {
+		t.Fatalf("a-dom source=%q source_id=%q asset_type=%q, want manual / '' / domain", domSource, domSourceID, domType)
 	}
 
 	var subCount int
@@ -368,12 +404,36 @@ func TestCleanupWatchScopeAssetsMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if subCount != 0 {
-		t.Fatalf("watch:scope subdomain asset count = %d, want 0", subCount)
+		t.Fatalf("watch:scope subdomain asset count for t-mig = %d, want 0", subCount)
 	}
 
 	var manSource string
 	if err := db.QueryRow(`SELECT source FROM assets WHERE id='a-man'`).Scan(&manSource); err != nil || manSource != "manual" {
 		t.Fatalf("manual asset source = %q (err=%v), want manual", manSource, err)
+	}
+
+	var oldSource, oldSourceID, oldType string
+	if err := db.QueryRow(`SELECT source, COALESCE(source_id,''), asset_type FROM assets WHERE id='a-only-old'`).Scan(&oldSource, &oldSourceID, &oldType); err != nil {
+		t.Fatalf("expected oldest watch:scope subdomain for t-only-sub to be promoted: %v", err)
+	}
+	if oldSource != "manual" || oldSourceID != "" || oldType != "domain" {
+		t.Fatalf("a-only-old source=%q source_id=%q asset_type=%q, want manual / '' / domain", oldSource, oldSourceID, oldType)
+	}
+
+	var newSubCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE id='a-only-new'`).Scan(&newSubCount); err != nil {
+		t.Fatal(err)
+	}
+	if newSubCount != 0 {
+		t.Fatalf("newer watch:scope subdomain count for t-only-sub = %d, want 0", newSubCount)
+	}
+
+	var remainingWatchScope int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE source='watch:scope'`).Scan(&remainingWatchScope); err != nil {
+		t.Fatal(err)
+	}
+	if remainingWatchScope != 0 {
+		t.Fatalf("remaining watch:scope assets = %d, want 0", remainingWatchScope)
 	}
 
 	var eventCount, archivedCount int

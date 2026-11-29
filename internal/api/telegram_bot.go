@@ -39,11 +39,9 @@ type TelegramChat struct {
 	NotifyMonitoring    bool   `json:"notify_monitoring"`
 	// Watch-tier alerts. The breadth/watch tier is a separate workload with its
 	// own volume: a watch round runs per project every 30 minutes, so its start
-	// and finish messages are OFF by default. The scope-landed alert is ON — a
-	// newly eligible host is the one event the operator must not miss.
+	// and finish messages are OFF by default while new-host alerts stay ON.
 	NotifyWatchScanStarted  bool   `json:"notify_watch_scan_started"`
 	NotifyWatchScanFinished bool   `json:"notify_watch_scan_finished"`
-	NotifyScopeLanded       bool   `json:"notify_scope_landed"`
 	NotifyNewHost           bool   `json:"notify_new_host"`
 	NotifyProgramScope      bool   `json:"notify_program_scope"`
 	NotifyHTTPStatus        bool   `json:"notify_http_status"`
@@ -260,7 +258,7 @@ func (b *TelegramBot) State(ctx context.Context) (TelegramState, error) {
 
 	rows, err := b.h.db.QueryContext(ctx, `SELECT id,chat_id,label,role,enabled,
 		notify_scan_started,notify_phase_finished,notify_scan_finished,notify_findings,notify_monitoring,
-		notify_watch_scan_started,notify_watch_scan_finished,notify_scope_landed,notify_new_host,
+		notify_watch_scan_started,notify_watch_scan_finished,notify_new_host,
 		notify_program_scope,notify_http_status,
 		created_at,updated_at FROM telegram_chats ORDER BY created_at`)
 	if err != nil {
@@ -269,14 +267,14 @@ func (b *TelegramBot) State(ctx context.Context) (TelegramState, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var c TelegramChat
-		var enabled, a, p, f, findings, monitoring, ws, wf, sl, nh, ps, hs int
+		var enabled, a, p, f, findings, monitoring, ws, wf, nh, ps, hs int
 		if err := rows.Scan(&c.ID, &c.ChatID, &c.Label, &c.Role, &enabled, &a, &p, &f, &findings, &monitoring,
-			&ws, &wf, &sl, &nh, &ps, &hs, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			&ws, &wf, &nh, &ps, &hs, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return state, err
 		}
 		c.Enabled, c.NotifyScanStarted, c.NotifyPhaseFinished = enabled == 1, a == 1, p == 1
 		c.NotifyScanFinished, c.NotifyFindings, c.NotifyMonitoring = f == 1, findings == 1, monitoring == 1
-		c.NotifyWatchScanStarted, c.NotifyWatchScanFinished, c.NotifyScopeLanded = ws == 1, wf == 1, sl == 1
+		c.NotifyWatchScanStarted, c.NotifyWatchScanFinished = ws == 1, wf == 1
 		c.NotifyNewHost, c.NotifyProgramScope, c.NotifyHTTPStatus = nh == 1, ps == 1, hs == 1
 		state.Chats = append(state.Chats, c)
 	}
@@ -381,25 +379,24 @@ func (b *TelegramBot) AddChat(ctx context.Context, c TelegramChat) (TelegramChat
 	c.ID = uuid.NewString()
 	// New chats receive all high-signal event types by default. The watch tier
 	// stays quiet: a watch round runs per project every 30 minutes, so its
-	// start/finish messages would flood the channel. The scope-landed alert is
-	// ON — a newly eligible host is the one event the operator must not miss.
-	// Routine scan start/phase/finish messages belong in Scan activity. A new
-	// chat starts quiet for those, while the four daily signals stay ON. The
-	// finding sweep still runs from the lifecycle callbacks (B6).
+	// start/finish messages would flood the channel. Routine scan start/phase/
+	// finish messages belong in Scan activity. A new chat starts quiet for
+	// those, while the four daily signals stay ON. The finding sweep still runs
+	// from the lifecycle callbacks (B6).
 	c.Enabled, c.NotifyScanStarted, c.NotifyPhaseFinished = true, false, false
 	c.NotifyScanFinished, c.NotifyFindings, c.NotifyMonitoring = false, true, true
 	c.NotifyWatchScanStarted, c.NotifyWatchScanFinished = false, false
-	c.NotifyScopeLanded, c.NotifyNewHost = true, true
+	c.NotifyNewHost = true
 	// The four daily signals stay ON for a new chat. Routine scan lifecycle
 	// messages for the watch tier stay OFF (B9).
 	c.NotifyProgramScope, c.NotifyHTTPStatus = true, true
 	_, err := b.h.db.ExecContext(ctx, `INSERT INTO telegram_chats(id,chat_id,label,role,enabled,
 		notify_scan_started,notify_phase_finished,notify_scan_finished,notify_findings,notify_monitoring,
-		notify_watch_scan_started,notify_watch_scan_finished,notify_scope_landed,notify_new_host,
+		notify_watch_scan_started,notify_watch_scan_finished,notify_new_host,
 		notify_program_scope,notify_http_status)
-		VALUES(?,?,?,?,?,?,?,?,1,1,?,?,?,?,?,?)`, c.ID, c.ChatID, c.Label, c.Role,
+		VALUES(?,?,?,?,?,?,?,?,1,1,?,?,?,?,?)`, c.ID, c.ChatID, c.Label, c.Role,
 		boolInt(c.Enabled), boolInt(c.NotifyScanStarted), boolInt(c.NotifyPhaseFinished), boolInt(c.NotifyScanFinished),
-		boolInt(c.NotifyWatchScanStarted), boolInt(c.NotifyWatchScanFinished), boolInt(c.NotifyScopeLanded), boolInt(c.NotifyNewHost),
+		boolInt(c.NotifyWatchScanStarted), boolInt(c.NotifyWatchScanFinished), boolInt(c.NotifyNewHost),
 		boolInt(c.NotifyProgramScope), boolInt(c.NotifyHTTPStatus))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -430,12 +427,12 @@ func (b *TelegramBot) UpdateChat(ctx context.Context, id string, c TelegramChat)
 	}
 	res, err := b.h.db.ExecContext(ctx, `UPDATE telegram_chats SET label=?,role=?,enabled=?,
 		notify_scan_started=?,notify_phase_finished=?,notify_scan_finished=?,notify_findings=?,notify_monitoring=?,
-		notify_watch_scan_started=?,notify_watch_scan_finished=?,notify_scope_landed=?,notify_new_host=?,
+		notify_watch_scan_started=?,notify_watch_scan_finished=?,notify_new_host=?,
 		notify_program_scope=?,notify_http_status=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		c.Label, c.Role, boolInt(c.Enabled), boolInt(c.NotifyScanStarted), boolInt(c.NotifyPhaseFinished),
 		boolInt(c.NotifyScanFinished), boolInt(c.NotifyFindings), boolInt(c.NotifyMonitoring),
-		boolInt(c.NotifyWatchScanStarted), boolInt(c.NotifyWatchScanFinished), boolInt(c.NotifyScopeLanded), boolInt(c.NotifyNewHost),
+		boolInt(c.NotifyWatchScanStarted), boolInt(c.NotifyWatchScanFinished), boolInt(c.NotifyNewHost),
 		boolInt(c.NotifyProgramScope), boolInt(c.NotifyHTTPStatus), id)
 	if err != nil {
 		return err
@@ -667,7 +664,6 @@ func (b *TelegramBot) drainOutbox(ctx context.Context) {
 			  WHEN 'program_scope' THEN c.notify_program_scope
 			  WHEN 'watch_scan_started' THEN c.notify_watch_scan_started
 			  WHEN 'watch_scan_finished' THEN c.notify_watch_scan_finished
-			  WHEN 'scope_landed' THEN c.notify_scope_landed
 			  WHEN 'new_host' THEN c.notify_new_host
 			  ELSE 1 END <> 1
 		)`); err != nil {
@@ -690,7 +686,6 @@ func (b *TelegramBot) drainOutbox(ctx context.Context) {
 		    WHEN 'program_scope' THEN c.notify_program_scope
 		    WHEN 'watch_scan_started' THEN c.notify_watch_scan_started
 		    WHEN 'watch_scan_finished' THEN c.notify_watch_scan_finished
-		    WHEN 'scope_landed' THEN c.notify_scope_landed
 		    WHEN 'new_host' THEN c.notify_new_host
 		    ELSE 1 END = 1
 		ORDER BY CASE WHEN o.category='finding' THEN 0 ELSE 1 END, o.created_at, o.rowid LIMIT 50`)
@@ -876,7 +871,7 @@ func telegramCategoryPreference(category string) string {
 		// Watch-tier categories. They map to their own per-chat switches, so the
 		// deep alerts and the breadth alerts never mix in one channel.
 		"watch_scan_started": "notify_watch_scan_started", "watch_scan_finished": "notify_watch_scan_finished",
-		"scope_landed": "notify_scope_landed", "new_host": "notify_new_host",
+		"new_host": "notify_new_host",
 		"http_status": "notify_http_status", "program_scope": "notify_program_scope",
 	}[category]
 }
@@ -1458,26 +1453,6 @@ func (b *TelegramBot) NotifyWatchScanFinished(taskID, targetID, domain, status s
 		text += "\n" + skippedSummary
 	}
 	b.enqueue("watch_scan_finished", "watch:finish:"+taskID+":"+status, text, b.scanKeyboard(targetID))
-}
-
-// NotifyScopeLanded delivers the grouped scope-landed alert. The scheduler
-// owns the event key, so the outbox deduplicates the window: one message per
-// tick window across every watch project, never one message per host.
-func (b *TelegramBot) NotifyScopeLanded(eventKey, summary string, hosts []string) {
-	text := "New eligible scope\n" + summary
-	if len(hosts) > 0 {
-		shown := hosts
-		extra := 0
-		if len(shown) > tgBatchMaxItems {
-			extra = len(shown) - tgBatchMaxItems
-			shown = shown[:tgBatchMaxItems]
-		}
-		text += "\n" + strings.Join(shown, "\n")
-		if extra > 0 {
-			text += fmt.Sprintf("\n… +%d more in Changes", extra)
-		}
-	}
-	b.enqueue("scope_landed", eventKey, text, nil)
 }
 
 // NotifyNewHosts delivers the grouped first-seen-alive alert for one watch

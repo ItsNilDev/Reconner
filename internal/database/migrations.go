@@ -2496,10 +2496,11 @@ func backfillBountyProgramRevisions(db *DB) error {
 	return err
 }
 
-// cleanupWatchScopeAssets converts operator-promoted watch:scope URL rows to
-// manual assets, retires unpromoted watch:scope subdomain rows without ever
-// leaving a project with zero approved scannable assets, and archives (rather
-// than deletes) historical watch_scope_events.
+// cleanupWatchScopeAssets converts all non-subdomain watch:scope rows to manual
+// assets (marking promoted URLs with decision_source='promoted'), retires
+// watch:scope subdomain rows (promoting the oldest one to a manual domain if a
+// target would otherwise be left with zero approved scannable assets), and
+// archives historical watch_scope_events.
 func cleanupWatchScopeAssets(db *DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -2510,13 +2511,50 @@ func cleanupWatchScopeAssets(db *DB) error {
 	for _, stmt := range []string{
 		// Clear source_id so a converted row is no longer tracked as an upstream
 		// bounty asset (which would otherwise make it immortal scope).
-		`UPDATE assets SET source = 'manual', source_id = '' WHERE source = 'watch:scope' AND asset_type = 'url'`,
-		// Only remove landed subdomains when the project keeps another approved,
-		// scannable asset. This preserves the same invariant as asset deletion.
-		`DELETE FROM assets WHERE source = 'watch:scope' AND asset_type = 'subdomain'
-		 AND EXISTS (SELECT 1 FROM assets AS keep WHERE keep.target_id = assets.target_id AND keep.id <> assets.id
-		   AND COALESCE(keep.approval_status,'approved') = 'approved'
-		   AND COALESCE(keep.asset_type,'domain') IN ('domain','wildcard','url','page','js','api','ip','cidr'))`,
+		// Promoted watch:scope URL rows preserve/set decision_source='promoted' in metadata.
+		`UPDATE assets
+		 SET source = 'manual',
+		     source_id = '',
+		     metadata = json_set(CASE WHEN json_valid(metadata) AND json_type(metadata) = 'object' THEN metadata ELSE '{}' END, '$.decision_source', 'promoted')
+		 WHERE source = 'watch:scope' AND COALESCE(asset_type,'') = 'url'`,
+		// Convert any remaining non-subdomain watch:scope rows (domain, api, js, etc.) to manual.
+		`UPDATE assets
+		 SET source = 'manual',
+		     source_id = ''
+		 WHERE source = 'watch:scope' AND COALESCE(asset_type,'') <> 'subdomain'`,
+		// Remove watch:scope subdomain rows for targets that already have at least one
+		// other approved scannable asset.
+		`DELETE FROM assets
+		 WHERE source = 'watch:scope' AND COALESCE(asset_type,'') = 'subdomain'
+		   AND EXISTS (
+		     SELECT 1 FROM assets AS keep
+		     WHERE keep.target_id = assets.target_id
+		       AND NOT (COALESCE(keep.source,'') = 'watch:scope' AND COALESCE(keep.asset_type,'') = 'subdomain')
+		       AND COALESCE(keep.approval_status,'approved') = 'approved'
+		       AND COALESCE(keep.asset_type,'domain') IN ('domain','wildcard','url','page','js','api','ip','cidr')
+		   )`,
+		// For any target that had ONLY watch:scope subdomain rows, promote the oldest one
+		// per target to a visible manual domain asset so no phantom row remains.
+		`UPDATE assets
+		 SET source = 'manual',
+		     asset_type = 'domain',
+		     source_id = ''
+		 WHERE id IN (
+		   SELECT id FROM (
+		     SELECT id,
+		            ROW_NUMBER() OVER (
+		              PARTITION BY target_id
+		              ORDER BY CASE WHEN COALESCE(approval_status,'approved') = 'approved' THEN 0 ELSE 1 END ASC,
+		                       COALESCE(created_at,'') ASC,
+		                       rowid ASC
+		            ) AS rn
+		     FROM assets
+		     WHERE source = 'watch:scope' AND COALESCE(asset_type,'') = 'subdomain'
+		   )
+		   WHERE rn = 1
+		 )`,
+		// Delete any remaining watch:scope subdomain rows.
+		`DELETE FROM assets WHERE source = 'watch:scope' AND COALESCE(asset_type,'') = 'subdomain'`,
 		`UPDATE watch_scope_events SET archived = 1 WHERE COALESCE(archived, 0) = 0`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {

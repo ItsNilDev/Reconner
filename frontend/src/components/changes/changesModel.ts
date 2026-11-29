@@ -30,6 +30,7 @@ export const CATEGORY_BY_TYPE: Record<string, ChangeCategory> = {
   scope_rule_added: 'assets',
   scope_rule_removed: 'assets',
   scope_re_eligible: 'assets',
+  scope_added: 'assets',
   scope_landed: 'assets',
   scope_modified: 'assets',
   scope_removed: 'assets',
@@ -115,7 +116,7 @@ export function inlineDiffPieces(oldValue: string, newValue: string): InlineDiff
 // ships legacy scope_landed bell rows. A dedicated renderer reads these fields
 // once, so neither the card nor the Details drawer prints serialized JSON.
 const SCOPE_EVENT_TYPES = new Set([
-  'scope_landed', 'scope_proposed', 'scope_modified', 'scope_removed',
+  'scope_added', 'scope_landed', 'scope_proposed', 'scope_modified', 'scope_removed',
   'scope_rule_added', 'scope_rule_removed', 'scope_rejected',
   'scope_re_eligible', 'out_of_scope',
 ])
@@ -157,6 +158,7 @@ const SCOPE_FIELD_LABELS: Record<string, string> = {
 }
 
 const SCOPE_VERBS: Record<string, string> = {
+  scope_added: 'Added to program scope.',
   scope_landed: 'Host landed.',
   scope_proposed: 'Scope proposed.',
   scope_modified: 'Scope modified.',

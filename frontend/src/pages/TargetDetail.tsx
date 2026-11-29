@@ -565,6 +565,12 @@ export default function TargetDetail() {
   const [newAsset, setNewAsset] = useState('')
   const [newAssetType, setNewAssetType] = useState('auto')
   const [assetBusy, setAssetBusy] = useState(false)
+  const [assetSearch, setAssetSearch] = useState('')
+  const [assetFilter, setAssetFilter] = useState<'all' | 'approved' | 'suspended' | 'new'>('all')
+  const [quickAddingAsset, setQuickAddingAsset] = useState<string | null>(null)
+  const [assetsOpen, setAssetsOpen] = useState(true)
+  const [oosOpen, setOosOpen] = useState(true)
+  const [historyOpen, setHistoryOpen] = useState(true)
   const [newExclusion, setNewExclusion] = useState('')
   const [exclusionBusy, setExclusionBusy] = useState(false)
   const [scopeEvents, setScopeEvents] = useState<BountyScopeEvent[]>([])
@@ -572,6 +578,7 @@ export default function TargetDetail() {
   const [revisions, setRevisions] = useState<ProgramRevision[]>([])
   const [hasLinkedProgram, setHasLinkedProgram] = useState(false)
   const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historyTotal, setHistoryTotal] = useState<number | undefined>(undefined)
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
   const [eventBusy, setEventBusy] = useState<string | null>(null)
   const [evidence, setEvidence] = useState<{ id: string; url: string; type: string } | null>(null)
@@ -678,8 +685,10 @@ export default function TargetDetail() {
       const rows = res?.revisions || []
       setRevisions(rows)
       setScopeEvents(res?.events || [])
+      setProgramNames(prev => ({ ...prev, ...(res?.program_names || {}) }))
       setHasLinkedProgram(Boolean(res?.has_linked_program))
-      setHistoryHasMore(rows.length >= 50)
+      setHistoryHasMore(res?.has_more ?? (rows.length >= 50))
+      setHistoryTotal(res?.total)
     }).catch(() => {})
   }, [id])
 
@@ -691,7 +700,9 @@ export default function TargetDetail() {
       if (id !== activeIdRef.current) return
       const rows = res?.revisions || []
       setRevisions(prev => [...prev, ...rows.filter(r => !prev.some(p => p.id === r.id))])
-      setHistoryHasMore(rows.length >= 50)
+      setProgramNames(prev => ({ ...prev, ...(res?.program_names || {}) }))
+      setHistoryHasMore(res?.has_more ?? (rows.length >= 50))
+      if (res?.total !== undefined) setHistoryTotal(res.total)
     }).catch(() => {}).finally(() => setHistoryLoadingMore(false))
   }
 
@@ -705,9 +716,14 @@ export default function TargetDetail() {
     setLoading(true)
     setTarget(null)
     setAssets([])
+    setAssetSearch('')
+    setAssetFilter('all')
     setScopeEvents([])
+    setProgramNames({})
     setRevisions([])
     setHasLinkedProgram(false)
+    setHistoryHasMore(false)
+    setHistoryTotal(undefined)
     setPaths([])
     setData([])
     setDataError('')
@@ -732,14 +748,7 @@ export default function TargetDetail() {
     }).catch(() => {})
     loadAssets()
     loadBountyHistory()
-    bountyApi.list().then(r => {
-      if (seq !== targetLoadSeqRef.current) return
-      const names: Record<string, string> = {}
-      for (const prog of r.programs || []) names[prog.id] = prog.name
-      setProgramNames(names)
-    }).catch(() => {})
   }, [id, loadBountyHistory, resetTabFilters])
-
   const loadAssets = () => {
     if (!id) return
     const reqId = id
@@ -754,6 +763,21 @@ export default function TargetDetail() {
     try { await targetsApi.addAsset(id, v, '', newAssetType === 'auto' ? undefined : newAssetType); setNewAsset(''); loadAssets(); addToast('success', 'Asset added') }
     catch (e) { addToast('error', e instanceof Error ? e.message : 'Failed to add asset') }
     finally { setAssetBusy(false) }
+  }
+
+  const quickAddAsset = async (value: string, assetType: 'domain' | 'url') => {
+    const v = value.trim()
+    if (!v || !id) return
+    setQuickAddingAsset(v)
+    try {
+      await targetsApi.addAsset(id, v, '', assetType)
+      loadAssets()
+      addToast('success', 'Added to Assets')
+    } catch (e) {
+      addToast('error', e instanceof Error ? e.message : 'Failed to add asset')
+    } finally {
+      setQuickAddingAsset(prev => (prev === v ? null : prev))
+    }
   }
 
   const resolveScopeEvent = async (event: BountyScopeEvent, decision: 'approve' | 'reject') => {
@@ -773,9 +797,11 @@ export default function TargetDetail() {
 
   const removeAsset = async (a: Asset) => {
     if (!id) return
+    if (a.source?.startsWith('bounty:') && !window.confirm('Remove this program asset? Future catalog syncs will keep it suppressed from automatic re-addition.')) {
+      return
+    }
     try { await targetsApi.deleteAsset(id, a.id); loadAssets() } catch { addToast('error', 'Failed to delete asset') }
   }
-
   const renameAsset = async (a: Asset) => {
     if (!id) return
     const name = window.prompt('Asset name', a.name || '')
@@ -1003,6 +1029,10 @@ export default function TargetDetail() {
   const footerShownCount = isVulnTab ? vulnGroupPage.length : pageData.length
   const footerTotalCount = isVulnTab ? vulnGroups.length : filteredData.length
   const footerHasMore = isVulnTab ? vulnGroups.length > visibleCount : hasMore
+  const assetValueSet = useMemo(
+    () => new Set(assets.map(a => a.value.trim().toLowerCase())),
+    [assets],
+  )
 
   const buildServerParams = (
     t: string,
@@ -1415,11 +1445,15 @@ export default function TargetDetail() {
         ...prev,
         watch_only: toBreadth,
         watch_paused: toBreadth ? false : prev.watch_paused,
-        monitor_enabled: toBreadth ? true : prev.monitor_enabled,
+        monitor_enabled: toBreadth ? false : prev.monitor_enabled,
       } : prev)
       addToast('success', toBreadth ? 'Project switched to breadth watch' : 'Project switched to deep scan')
       setCoverageDialogOpen(false)
       targetsApi.get(id).then(setTarget).catch(() => {})
+      if (toBreadth) {
+        loadAssets()
+        loadBountyHistory()
+      }
     } catch (e) {
       addToast('error', e instanceof Error ? e.message : 'Could not change coverage')
     } finally { setCoverageBusy(false) }
@@ -1437,8 +1471,32 @@ export default function TargetDetail() {
     }
   }
 
-  const manualExclusions = (target.exclude_scope || '').split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean)
-  const managedExclusions = target.managed_exclusions || []
+  const manualExclusions = (() => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of (target.exclude_scope || '').split(/[\r\n,]+/)) {
+      const pattern = raw.trim()
+      if (!pattern) continue
+      const key = pattern.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(pattern)
+    }
+    return out
+  })()
+  const managedExclusions = (() => {
+    const seen = new Set<string>()
+    const out: NonNullable<Target['managed_exclusions']> = []
+    for (const rule of target.managed_exclusions || []) {
+      const pattern = (rule.pattern || '').trim()
+      if (!pattern) continue
+      const key = `${rule.program_id}::${pattern.toLowerCase()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ ...rule, pattern })
+    }
+    return out
+  })()
   const exclusionPatterns = [...managedExclusions.map(r => r.pattern), ...manualExclusions]
   // A disabled Scan control is better than an operator clicking through to a
   // scan whose host the exclusion layer will silently drop.
@@ -1464,6 +1522,7 @@ export default function TargetDetail() {
       setNewExclusion('')
       setTarget(prev => prev ? { ...prev, exclude_scope: res.exclude_scope } : prev)
       refreshTargetAfterExclusion()
+      loadAssets()
       addToast('success', res.changed ? 'Out-of-scope pattern added' : 'Pattern was already excluded')
     } catch (e) {
       addToast('error', e instanceof Error ? e.message : 'Failed to update out-of-scope rules')
@@ -1480,6 +1539,7 @@ export default function TargetDetail() {
       const res = await targetsApi.removeExclusion(id, pattern)
       setTarget(prev => prev ? { ...prev, exclude_scope: res.exclude_scope } : prev)
       refreshTargetAfterExclusion()
+      loadAssets()
       addToast('success', res.changed ? 'Out-of-scope pattern removed' : 'Pattern was already removed')
     } catch (e) {
       addToast('error', e instanceof Error ? e.message : 'Failed to remove out-of-scope rule')
@@ -1538,7 +1598,7 @@ export default function TargetDetail() {
                         {target.priority}
                       </Badge>
                     )}
-                    {target.monitor_enabled && <span className="badge-low">Automated</span>}
+                    {target.monitor_enabled && !target.watch_only && <span className="badge-low">Automated</span>}
                   </div>
                   {target.name && <p className="mt-1.5 max-w-3xl truncate font-mono text-[11px] text-text-muted" title={target.domain}>{target.domain}</p>}
                 </div>
@@ -1600,106 +1660,195 @@ export default function TargetDetail() {
       )}
 
       {/* Assets — scan each one individually, add / remove / name them. */}
-      <div className="card p-4">
-        <div className="flex items-center justify-between mb-3">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-            Assets <span className="normal-case text-text-muted/70">— scanned individually</span>
-          </p>
-          <span className="text-[10px] text-text-muted">{assets.length}</span>
-        </div>
-		<div className="flex flex-col sm:flex-row gap-2 mb-3">
-		  <select value={newAssetType} onChange={e => setNewAssetType(e.target.value)} className="bg-surface-alt border border-border rounded px-2 py-1.5 text-xs text-text-primary sm:w-32">
-			{[['auto','Auto type'],['domain','Domain'],['url','URL / page'],['js','JavaScript'],['api','API'],['wildcard','Wildcard'],['ip','IP / range'],['cidr','CIDR'],['app_store','App store'],['source_code','Source code'],['other','Other']].map(([v,l]) => <option key={v} value={v} className="bg-surface-3">{l}</option>)}
-		  </select>
-          <input value={newAsset} onChange={e => setNewAsset(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') addAsset() }}
-			placeholder="domain, URL, IP, CIDR, or IP range"
-            className="flex-1 bg-surface-alt border border-border rounded px-2 py-1.5 text-xs font-mono" />
-          <Button size="sm" variant="secondary" loading={assetBusy} onClick={addAsset}>Add</Button>
-        </div>
-        {assets.length === 0 ? (
-          <p className="text-xs text-text-muted py-2">No assets yet — add one above, or they’re seeded from the target’s scope on creation.</p>
-        ) : (
-          <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
-            {assets.map(a => (
-              <div key={a.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05] flex-wrap sm:flex-nowrap">
-				<span className={cn('text-[9px] px-1.5 py-0.5 rounded font-semibold uppercase shrink-0',
-                  a.kind === 'network' ? 'bg-series-3/15 text-series-3' : a.kind === 'mixed' ? 'bg-severity-low/15 text-severity-low' : 'bg-accent-muted text-accent-hover')}>{a.kind}</span>
-				<span className="text-[9px] px-1.5 py-0.5 rounded bg-white/[.05] text-text-muted uppercase shrink-0">{a.asset_type || 'domain'}</span>
-				{isNewAsset(a) && <Badge variant="low">NEW</Badge>}
-				{a.approval_status !== 'approved' && <Badge variant={a.approval_status === 'suspended' ? 'critical' : 'medium'}>{a.approval_status}</Badge>}
-                <div className="min-w-0 flex-1">
-                  {a.name && <p className="text-xs font-medium truncate">{a.name}</p>}
-                  <p className="text-[11px] font-mono text-text-secondary truncate" title={a.value}>{a.value}</p>
-                </div>
-                <Button size="sm" variant="primary" disabled={a.approval_status !== 'approved' || !isScannableProjectAsset(a) || assetIsExcluded(a.value)}
-					title={assetIsExcluded(a.value) ? 'Excluded by an out-of-scope rule' : !isScannableProjectAsset(a) ? 'Reference-only asset type' : undefined} onClick={() => setScanAsset(a)}>Scan</Button>
-                <button onClick={() => renameAsset(a)} title="Rename" className="p-1 rounded text-text-muted hover:text-accent hover:bg-accent/10">
-                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
-                </button>
-                <button onClick={() => removeAsset(a)} title="Delete" className="p-1 rounded text-text-muted hover:text-severity-critical hover:bg-severity-critical/10">
-                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+      {(() => {
+        const approvedCount = assets.filter(a => a.approval_status === 'approved').length
+        const suspendedCount = assets.filter(a => a.approval_status === 'suspended').length
+        const assetQuery = assetSearch.trim().toLowerCase()
+        const filteredAssets = assets.filter(a => {
+          if (assetFilter === 'approved' && a.approval_status !== 'approved') return false
+          if (assetFilter === 'suspended' && a.approval_status !== 'suspended') return false
+          if (assetFilter === 'new' && !isNewAsset(a)) return false
+          if (!assetQuery) return true
+          return (
+            a.value.toLowerCase().includes(assetQuery) ||
+            (a.name || '').toLowerCase().includes(assetQuery) ||
+            (a.asset_type || '').toLowerCase().includes(assetQuery)
+          )
+        })
+        return (
+          <div className="card p-4">
+            <div className={cn('flex items-center justify-between gap-2', assetsOpen && 'mb-3')}>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                Assets <span className="normal-case text-text-muted/70">— scanned individually</span>
+              </p>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-text-muted">
+                  {assets.length === 0 ? '0' : `${approvedCount} approved${suspendedCount > 0 ? ` · ${suspendedCount} suspended` : ''}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAssetsOpen(v => !v)}
+                  aria-expanded={assetsOpen}
+                  aria-label={assetsOpen ? 'Collapse Assets' : 'Expand Assets'}
+                  className="text-[11px] text-text-muted hover:text-text-secondary px-1.5 py-0.5 rounded border border-border"
+                >
+                  {assetsOpen ? 'Collapse' : 'Expand'}
                 </button>
               </div>
-            ))}
+            </div>
+            {assetsOpen && (
+              <>
+                <div className="flex flex-col sm:flex-row gap-2 mb-3">
+                  <select value={newAssetType} onChange={e => setNewAssetType(e.target.value)} className="bg-surface-alt border border-border rounded px-2 py-1.5 text-xs text-text-primary sm:w-32">
+                    {[['auto','Auto type'],['domain','Domain'],['url','URL / page'],['js','JavaScript'],['api','API'],['wildcard','Wildcard'],['ip','IP / range'],['cidr','CIDR'],['app_store','App store'],['source_code','Source code'],['other','Other']].map(([v,l]) => <option key={v} value={v} className="bg-surface-3">{l}</option>)}
+                  </select>
+                  <input value={newAsset} onChange={e => setNewAsset(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') addAsset() }}
+                    placeholder="domain, URL, IP, CIDR, or IP range"
+                    className="flex-1 bg-surface-alt border border-border rounded px-2 py-1.5 text-xs font-mono" />
+                  <Button size="sm" variant="secondary" loading={assetBusy} onClick={addAsset}>Add</Button>
+                </div>
+                {assets.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 mb-3">
+                    <input
+                      type="search"
+                      value={assetSearch}
+                      onChange={e => setAssetSearch(e.target.value)}
+                      placeholder="Filter assets…"
+                      aria-label="Filter assets"
+                      className="rounded border border-border bg-surface-alt px-2 py-1 text-xs text-text-primary placeholder:text-text-muted w-48"
+                    />
+                    <div className="flex items-center gap-1 flex-wrap text-[11px]">
+                      {([
+                        ['all', 'All'],
+                        ['approved', 'Approved'],
+                        ['suspended', 'Suspended'],
+                        ['new', 'NEW'],
+                      ] as const).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setAssetFilter(key)}
+                          className={cn(
+                            'px-2 py-1 rounded border transition-colors',
+                            assetFilter === key
+                              ? 'border-accent bg-accent/15 text-accent'
+                              : 'border-border text-text-muted hover:text-text-secondary',
+                          )}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {assets.length === 0 ? (
+                  <p className="text-xs text-text-muted py-2">No assets yet — add one above, or they’re seeded from the target’s scope on creation.</p>
+                ) : filteredAssets.length === 0 ? (
+                  <p className="text-xs text-text-muted py-2">No assets match the current filter.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                    {filteredAssets.map(a => {
+                      const isExcluded = a.excluded ?? assetIsExcluded(a.value)
+                      return (
+                        <div key={a.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05] flex-wrap sm:flex-nowrap">
+                          <span className={cn('text-[9px] px-1.5 py-0.5 rounded font-semibold uppercase shrink-0',
+                            a.kind === 'network' ? 'bg-series-3/15 text-series-3' : a.kind === 'mixed' ? 'bg-severity-low/15 text-severity-low' : 'bg-accent-muted text-accent-hover')}>{a.kind}</span>
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/[.05] text-text-muted uppercase shrink-0">{a.asset_type || 'domain'}</span>
+                          {isNewAsset(a) && <span title="Added within the last 30 days" className="badge badge-low">NEW</span>}
+                          {a.approval_status !== 'approved' && <Badge variant={a.approval_status === 'suspended' ? 'critical' : 'medium'}>{a.approval_status}</Badge>}
+                          <div className="min-w-0 flex-1">
+                            {a.name && <p className="text-xs font-medium truncate">{a.name}</p>}
+                            <p className="text-[11px] font-mono text-text-secondary truncate" title={a.value}>{a.value}</p>
+                          </div>
+                          <Button size="sm" variant="primary" disabled={a.approval_status !== 'approved' || !isScannableProjectAsset(a) || isExcluded}
+                            title={isExcluded ? 'Excluded by an out-of-scope rule' : !isScannableProjectAsset(a) ? 'Reference-only asset type' : undefined} onClick={() => setScanAsset(a)}>Scan</Button>
+                          <button onClick={() => renameAsset(a)} title="Rename" className="p-1 rounded text-text-muted hover:text-accent hover:bg-accent/10">
+                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
+                          </button>
+                          <button onClick={() => removeAsset(a)} title="Delete" className="p-1 rounded text-text-muted hover:text-severity-critical hover:bg-severity-critical/10">
+                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </>
+            )}
           </div>
-        )}
-      </div>
+        )
+      })()}
 
       {/* Out-of-scope — program-managed deny rules (read-only) and manual exclusions. */}
       <div className="card p-4">
-        <div className="flex items-center justify-between mb-3">
+        <div className={cn('flex items-center justify-between gap-2', oosOpen && 'mb-3')}>
           <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
             Out-of-scope <span className="normal-case text-text-muted/70">— excluded from discovery and scanning</span>
           </p>
-          <span className="text-[10px] text-text-muted">
-            {new Set(exclusionPatterns.map(p => p.toLowerCase())).size}
-          </span>
-        </div>
-        <div className="flex flex-col sm:flex-row gap-2 mb-3">
-          <input
-            value={newExclusion}
-            onChange={e => setNewExclusion(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') addExclusion() }}
-            placeholder="exclude host, *.wildcard, IP, CIDR, or URL pattern"
-            aria-label="Out-of-scope pattern"
-            className="flex-1 bg-surface-alt border border-border rounded px-2 py-1.5 text-xs font-mono"
-          />
-          <Button size="sm" variant="secondary" loading={exclusionBusy} onClick={addExclusion}>Add</Button>
-        </div>
-        {managedExclusions.length === 0 && manualExclusions.length === 0 ? (
-          <p className="text-xs text-text-muted py-2">No out-of-scope rules configured.</p>
-        ) : (
-          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-            {managedExclusions.map((rule, idx) => (
-              <div key={`prog:${rule.program_id}:${rule.pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
-                <Badge variant="info">{programNames[rule.program_id] || 'Program'}</Badge>
-                <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{rule.pattern}</code>
-              </div>
-            ))}
-            {manualExclusions.map((pattern, idx) => (
-              <div key={`manual:${pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
-                <Badge variant="neutral">Manual</Badge>
-                <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{pattern}</code>
-                <button
-                  type="button"
-                  disabled={exclusionBusy}
-                  onClick={() => removeExclusion(idx)}
-                  title="Delete"
-                  aria-label={`Remove out-of-scope ${pattern}`}
-                  className="p-1 rounded text-text-muted hover:text-severity-critical hover:bg-severity-critical/10 disabled:opacity-50"
-                >
-                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
-                </button>
-              </div>
-            ))}
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-text-muted">
+              {managedExclusions.length + manualExclusions.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => setOosOpen(v => !v)}
+              aria-expanded={oosOpen}
+              aria-label={oosOpen ? 'Collapse Out-of-scope' : 'Expand Out-of-scope'}
+              className="text-[11px] text-text-muted hover:text-text-secondary px-1.5 py-0.5 rounded border border-border"
+            >
+              {oosOpen ? 'Collapse' : 'Expand'}
+            </button>
           </div>
+        </div>
+        {oosOpen && (
+          <>
+            <div className="flex flex-col sm:flex-row gap-2 mb-3">
+              <input
+                value={newExclusion}
+                onChange={e => setNewExclusion(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter') addExclusion() }}
+                placeholder="exclude host, *.wildcard, IP, CIDR, or URL pattern"
+                aria-label="Out-of-scope pattern"
+                className="flex-1 bg-surface-alt border border-border rounded px-2 py-1.5 text-xs font-mono"
+              />
+              <Button size="sm" variant="secondary" loading={exclusionBusy} onClick={addExclusion}>Add</Button>
+            </div>
+            {managedExclusions.length === 0 && manualExclusions.length === 0 ? (
+              <p className="text-xs text-text-muted py-2">No out-of-scope rules configured.</p>
+            ) : (
+              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                {managedExclusions.map((rule, idx) => (
+                  <div key={`prog:${rule.program_id}:${rule.pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
+                    <Badge variant="info">{programNames[rule.program_id] || 'Program'}</Badge>
+                    <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{rule.pattern}</code>
+                  </div>
+                ))}
+                {manualExclusions.map((pattern, idx) => (
+                  <div key={`manual:${pattern}:${idx}`} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/[.02] border border-white/[.05]">
+                    <Badge variant="neutral">Manual</Badge>
+                    <code className="text-[11px] font-mono text-text-secondary min-w-0 flex-1 break-all">{pattern}</code>
+                    <button
+                      type="button"
+                      disabled={exclusionBusy}
+                      onClick={() => removeExclusion(idx)}
+                      title="Delete"
+                      aria-label={`Remove out-of-scope ${pattern}`}
+                      className="p-1 rounded text-text-muted hover:text-severity-critical hover:bg-severity-critical/10 disabled:opacity-50"
+                    >
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
 
       {(hasLinkedProgram || revisions.length > 0 || scopeEvents.length > 0) && (
         <div className="card p-4">
-          <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+          <div className={cn('flex items-center justify-between gap-2 flex-wrap', historyOpen && 'mb-3')}>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
                 Program history
@@ -1708,19 +1857,33 @@ export default function TargetDetail() {
                 Chronological upstream scope revisions and review decisions.
               </p>
             </div>
-            <Button size="sm" variant="ghost" onClick={loadBountyHistory}>Refresh</Button>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={loadBountyHistory}>Refresh</Button>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(v => !v)}
+                aria-expanded={historyOpen}
+                aria-label={historyOpen ? 'Collapse Program history' : 'Expand Program history'}
+                className="text-[11px] text-text-muted hover:text-text-secondary px-1.5 py-0.5 rounded border border-border"
+              >
+                {historyOpen ? 'Collapse' : 'Expand'}
+              </button>
+            </div>
           </div>
-          <ProgramHistory
-            revisions={revisions}
-            events={scopeEvents}
-            programNames={programNames}
-            watchOnly={Boolean(target.watch_only)}
-            eventBusy={eventBusy}
-            onResolveEvent={resolveScopeEvent}
-            hasMore={historyHasMore}
-            loadingMore={historyLoadingMore}
-            onLoadMore={loadMoreBountyHistory}
-          />
+          {historyOpen && (
+            <ProgramHistory
+              revisions={revisions}
+              events={scopeEvents}
+              programNames={programNames}
+              totalCount={historyTotal}
+              watchOnly={Boolean(target.watch_only)}
+              eventBusy={eventBusy}
+              onResolveEvent={resolveScopeEvent}
+              hasMore={historyHasMore}
+              loadingMore={historyLoadingMore}
+              onLoadMore={loadMoreBountyHistory}
+            />
+          )}
         </div>
       )}
 
@@ -2094,6 +2257,17 @@ export default function TargetDetail() {
                               <span title="Discovered via virtual-host scan (not in DNS)" className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-accent/20 text-accent-hover shrink-0">vhost</span>
                             )}
                             <CopyButton text={s.subdomain} />
+                            {!assetValueSet.has(s.subdomain.trim().toLowerCase()) && (
+                              <button
+                                type="button"
+                                disabled={quickAddingAsset === s.subdomain.trim()}
+                                onClick={() => quickAddAsset(s.subdomain, 'domain')}
+                                title="Add host to project Assets"
+                                className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                              >
+                                + Asset
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className="table-cell font-mono text-xs">{s.ip || '—'}</td>
@@ -2110,6 +2284,17 @@ export default function TargetDetail() {
                           <div className="flex items-center gap-1.5">
                             <a href={s.url} target="_blank" rel="noreferrer" className="text-accent hover:underline text-xs font-mono truncate">{truncate(s.url, 60)}</a>
                             <CopyButton text={s.url} />
+                            {!assetValueSet.has(s.url.trim().toLowerCase()) && (
+                              <button
+                                type="button"
+                                disabled={quickAddingAsset === s.url.trim()}
+                                onClick={() => quickAddAsset(s.url, 'url')}
+                                title="Add URL to project Assets"
+                                className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                              >
+                                + Asset
+                              </button>
+                            )}
                             {s.waf && (
                               <span title={`Behind WAF: ${s.waf}`}
                                 className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-severity-medium/15 text-severity-medium whitespace-nowrap">

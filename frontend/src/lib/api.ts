@@ -3,7 +3,7 @@ import type {
   Parameter, DirectoryFinding, AdminPanelFinding, BackupFinding, OpenRedirectFinding,
   NucleiFinding, VulnFinding, Task, TaskLog, TaskPhase, DashboardStats, AttackPath,
   NetworkService, IngramCamera, Asset, FileBodyResponse, ChangeEntry, WatchRound,
-  BountyProgram, BountySyncState, BountyScopeEvent, ProgramRevision, TargetBountyHistory,
+  BountyProgram, BountySyncState, BountyScopeEvent, ProgramHistoryResponse, TargetBountyHistory,
 } from '../types'
 
 const BASE = '/api'
@@ -244,11 +244,11 @@ export const bounty = {
   events: (targetId: string) => req<BountyScopeEvent[]>(`/targets/${targetId}/bounty-events`),
   resolveEvent: (targetId: string, eventId: string, decision: 'approve' | 'reject') =>
     req<{ status: string }>(`/targets/${targetId}/bounty-events/${eventId}`, { method: 'POST', body: JSON.stringify({ decision }) }),
-  programHistory: (programId: string, paging?: { limit?: number; offset?: number }) => {
+  programHistory: (programId: string, paging?: { limit?: number; offset?: number }): Promise<ProgramHistoryResponse> => {
     const q = new URLSearchParams()
     if (paging?.limit) q.set('limit', String(paging.limit))
     if (paging?.offset) q.set('offset', String(paging.offset))
-    return req<ProgramRevision[]>(`/bounty/programs/${programId}/history${q.toString() ? `?${q}` : ''}`)
+    return req<ProgramHistoryResponse>(`/bounty/programs/${programId}/history${q.toString() ? `?${q}` : ''}`)
   },
   targetHistory: (targetId: string, paging?: { limit?: number; offset?: number }) => {
     const q = new URLSearchParams()

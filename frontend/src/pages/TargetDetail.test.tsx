@@ -108,9 +108,17 @@ function mockBaseEndpoints(
     if (url.pathname === '/api/targets/t1/graph') return ok({ attack_paths: [] })
     if (url.pathname === '/api/targets/t1/assets') return ok(options?.assets ?? [])
     if (url.pathname === '/api/targets/t1/bounty-history') {
-      return ok(options?.bountyHistory ?? { revisions: [], events: [], has_linked_program: false })
+      return ok(options?.bountyHistory ?? {
+        revisions: [],
+        events: [],
+        program_names: {},
+        has_linked_program: false,
+        total: 0,
+        has_more: false,
+        limit: 50,
+        offset: 0,
+      })
     }
-    if (url.pathname === '/api/bounty/programs') return ok({ programs: [], total: 0, page: 1, limit: 50 })
     if (url.pathname === '/api/targets/t1/subdomains') return onSubdomains(url, init)
     throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`)
   })
@@ -440,7 +448,9 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
     const pendingRow = screen.getByText('pending.example.com').closest('div')!.parentElement!
 
     expect(within(initialRow).queryByText('NEW')).not.toBeInTheDocument()
-    expect(within(recentRow).getByText('NEW')).toBeInTheDocument()
+    const newBadge = within(recentRow).getByText('NEW')
+    expect(newBadge).toBeInTheDocument()
+    expect(newBadge).toHaveAttribute('title', 'Added within the last 30 days')
     expect(within(expiredRow).queryByText('NEW')).not.toBeInTheDocument()
     expect(within(pendingRow).queryByText('NEW')).not.toBeInTheDocument()
   })
@@ -679,5 +689,248 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
     // an event was auto-approved when an operator may have approved it manually.
     expect(screen.queryByText('Auto-approved')).not.toBeInTheDocument()
     expect(screen.getByText('Approved')).toBeInTheDocument()
+  })
+
+  it('populates Out-of-scope and ProgramHistory program badges from bounty-history program_names without calling /api/bounty/programs, and deduplicates exclusion rules', async () => {
+    const target = makeTarget({
+      managed_exclusions: [
+        { program_id: 'prog1', pattern: '*.dev.example.com' },
+        { program_id: 'prog1', pattern: '*.DEV.example.com' },
+      ],
+      exclude_scope: 'legacy.example.com\nLEGACY.example.com',
+    })
+    const history: TargetBountyHistory = {
+      has_linked_program: true,
+      program_names: { prog1: 'Acme Security' },
+      total: 1,
+      has_more: false,
+      limit: 50,
+      offset: 0,
+      revisions: [],
+      events: [
+        {
+          id: 'ev-unmatched',
+          target_id: 't1',
+          program_id: 'prog1',
+          program_asset_id: 'pa-1',
+          event_type: 'added',
+          identifier: 'portal.example.com',
+          old_json: '{}',
+          new_json: '{}',
+          status: 'pending',
+          detected_at: daysAgo(1),
+          resolved_at: null,
+        },
+      ],
+    }
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      {},
+      {
+        bountyHistory: history,
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1' && (!init?.method || init.method === 'GET')) {
+            return ok(target)
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('Out-of-scope')
+    const oosCard = screen.getByText('Out-of-scope').closest('.card')! as HTMLElement
+    expect(within(oosCard).getByText('Acme Security')).toBeInTheDocument()
+    expect(within(oosCard).getAllByText(/\.dev\.example\.com/i)).toHaveLength(1)
+    expect(within(oosCard).getAllByText(/legacy\.example\.com/i)).toHaveLength(1)
+    expect(within(oosCard).getByText('2')).toBeInTheDocument()
+
+    await screen.findByText('Program history')
+    const historyCard = screen.getByText('Program history').closest('.card')! as HTMLElement
+    expect(within(historyCard).getByText(/Acme Security/)).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/bounty/programs'))).toBe(false)
+  })
+
+  it('disables Scan button when Asset has excluded: true from backend', async () => {
+    const excludedAsset = makeAsset({
+      id: 'a-excl',
+      value: '10.20.30.40',
+      kind: 'network',
+      asset_type: 'ip',
+      excluded: true,
+    })
+    const allowedAsset = makeAsset({
+      id: 'a-ok',
+      value: 'allowed.example.com',
+      kind: 'web',
+      asset_type: 'domain',
+      excluded: false,
+    })
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      {},
+      { assets: [excludedAsset, allowedAsset] },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('10.20.30.40')
+    const excludedRow = screen.getByText('10.20.30.40').closest('div')!.parentElement!
+    const allowedRow = screen.getByText('allowed.example.com').closest('div')!.parentElement!
+
+    const excludedScanBtn = within(excludedRow).getByRole('button', { name: 'Scan' })
+    expect(excludedScanBtn).toBeDisabled()
+    expect(excludedScanBtn).toHaveAttribute('title', 'Excluded by an out-of-scope rule')
+    expect(within(allowedRow).getByRole('button', { name: 'Scan' })).toBeEnabled()
+  })
+
+  it('keeps monitor_enabled false and refreshes assets and bounty history when switching coverage to Breadth', async () => {
+    let putBody: Record<string, unknown> | null = null
+    let assetsCalls = 0
+    let historyCalls = 0
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp([], 0),
+      { watch_only: false, monitor_enabled: true },
+      {
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1' && init?.method === 'PUT') {
+            putBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
+            // Delay follow-up handling via normal mockBaseEndpoints PUT so we also exercise optimistic state.
+            return null
+          }
+          if (url.pathname === '/api/targets/t1/assets') {
+            assetsCalls += 1
+          }
+          if (url.pathname === '/api/targets/t1/bounty-history') {
+            historyCalls += 1
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('Scan coverage')
+    expect(screen.getByText('Automated')).toBeInTheDocument()
+
+    const initialAssetsCalls = assetsCalls
+    const initialHistoryCalls = historyCalls
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Apply' }))
+
+    await waitFor(() => expect(putBody).toEqual({ watch_only: true }))
+    await waitFor(() => expect(screen.getByText('Monitored by watch rounds')).toBeInTheDocument())
+    expect(screen.queryByText('Automated')).not.toBeInTheDocument()
+    expect(screen.queryByText('Monitoring On')).not.toBeInTheDocument()
+    await waitFor(() => expect(assetsCalls).toBeGreaterThan(initialAssetsCalls))
+    await waitFor(() => expect(historyCalls).toBeGreaterThan(initialHistoryCalls))
+  })
+
+  it('confirms deletion of bounty:* assets, filters Assets, and quick-adds Hosts via + Asset', async () => {
+    let currentAssets: Asset[] = [
+      makeAsset({
+        id: 'a-bounty',
+        value: 'bounty.example.com',
+        source: 'bounty:prog1',
+        approval_status: 'approved',
+        initial_import: 0,
+        created_at: daysAgo(2),
+      }),
+      makeAsset({
+        id: 'a-susp',
+        value: 'manual.example.com',
+        source: 'manual',
+        approval_status: 'suspended',
+      }),
+    ]
+    let deletedAssetId: string | null = null
+    let addedAssetBody: Record<string, unknown> | null = null
+    const confirmSpy = vi.spyOn(window, 'confirm')
+
+    const subdomains: Subdomain[] = [
+      { ...makeSubdomains(0, 1)[0], id: 'sub-b', subdomain: 'BOUNTY.EXAMPLE.COM' },
+      { ...makeSubdomains(1, 1)[0], id: 'sub-h', subdomain: 'host-1.example.com' },
+    ]
+
+    const fetchMock = mockBaseEndpoints(
+      () => pageResp(subdomains, subdomains.length),
+      {},
+      {
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1/assets') {
+            if (init?.method === 'POST') {
+              addedAssetBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
+              const created = makeAsset({
+                id: 'a-added',
+                value: String(addedAssetBody.value || ''),
+                source: 'manual',
+                asset_type: String(addedAssetBody.asset_type || 'domain'),
+              })
+              currentAssets = [...currentAssets, created]
+              return ok(created)
+            }
+            return ok(currentAssets)
+          }
+          if (url.pathname === '/api/targets/t1/assets/a-bounty' && init?.method === 'DELETE') {
+            deletedAssetId = 'a-bounty'
+            currentAssets = currentAssets.filter(a => a.id !== 'a-bounty')
+            return ok(undefined)
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderTargetDetail()
+
+    await screen.findByText('bounty.example.com')
+    const assetsCard = screen.getByText('Assets').closest('.card')! as HTMLElement
+    expect(within(assetsCard).getByText('1 approved · 1 suspended')).toBeInTheDocument()
+
+    // Filter chips & search
+    fireEvent.click(within(assetsCard).getByRole('button', { name: 'Suspended' }))
+    expect(within(assetsCard).getByText('manual.example.com')).toBeInTheDocument()
+    expect(within(assetsCard).queryByText('bounty.example.com')).not.toBeInTheDocument()
+
+    fireEvent.click(within(assetsCard).getByRole('button', { name: 'NEW' }))
+    expect(within(assetsCard).getByText('bounty.example.com')).toBeInTheDocument()
+    expect(within(assetsCard).queryByText('manual.example.com')).not.toBeInTheDocument()
+
+    fireEvent.click(within(assetsCard).getByRole('button', { name: 'All' }))
+    fireEvent.change(within(assetsCard).getByLabelText('Filter assets'), { target: { value: 'manual' } })
+    expect(within(assetsCard).getByText('manual.example.com')).toBeInTheDocument()
+    expect(within(assetsCard).queryByText('bounty.example.com')).not.toBeInTheDocument()
+    fireEvent.change(within(assetsCard).getByLabelText('Filter assets'), { target: { value: '' } })
+
+    // Quick + Asset on Hosts tab: hidden for BOUNTY.EXAMPLE.COM, works for host-1.example.com
+    await screen.findByText('host-1.example.com')
+    const existingHostRow = screen.getByText('BOUNTY.EXAMPLE.COM').closest('tr')!
+    const newHostRow = screen.getByText('host-1.example.com').closest('tr')!
+    expect(within(existingHostRow).queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument()
+    fireEvent.click(within(newHostRow).getByRole('button', { name: '+ Asset' }))
+
+    await waitFor(() => expect(addedAssetBody).toEqual({ value: 'host-1.example.com', name: '', asset_type: 'domain' }))
+    await waitFor(() => expect(within(newHostRow).queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument())
+
+    // Confirmation required for bounty:* asset deletion
+    const bountyRow = within(assetsCard).getByText('bounty.example.com').closest('div')!.parentElement!
+    confirmSpy.mockReturnValueOnce(false)
+    fireEvent.click(within(bountyRow).getByRole('button', { name: 'Delete' }))
+    expect(confirmSpy).toHaveBeenCalledWith('Remove this program asset? Future catalog syncs will keep it suppressed from automatic re-addition.')
+    expect(deletedAssetId).toBeNull()
+
+    confirmSpy.mockReturnValueOnce(true)
+    fireEvent.click(within(bountyRow).getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expect(deletedAssetId).toBe('a-bounty'))
   })
 })

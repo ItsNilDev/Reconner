@@ -27,6 +27,7 @@ export interface Asset {
   approval_status: 'approved' | 'pending' | 'suspended'
   initial_import?: boolean | number
   monitor_enabled: boolean
+  excluded?: boolean
   metadata: string
   created_at: string
   updated_at: string
@@ -141,10 +142,25 @@ export interface ProgramRevision {
   recorded_at: string
 }
 
+export interface ProgramHistoryResponse {
+  revisions: ProgramRevision[]
+  events: BountyScopeEvent[]
+  program_names?: Record<string, string>
+  total: number
+  has_more: boolean
+  limit: number
+  offset: number
+}
+
 export interface TargetBountyHistory {
   revisions: ProgramRevision[]
   events: BountyScopeEvent[]
+  program_names?: Record<string, string>
   has_linked_program: boolean
+  total?: number
+  has_more?: boolean
+  limit?: number
+  offset?: number
 }
 
 export interface ManagedExclusion {

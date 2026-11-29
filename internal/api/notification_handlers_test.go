@@ -106,7 +106,7 @@ func TestNotificationBucketsCoverAllTypes(t *testing.T) {
 	if _, err := h.db.Exec(`INSERT INTO targets(id,domain,owner_id) VALUES ('b-t','bucket.example',?)`, adminID); err != nil {
 		t.Fatal(err)
 	}
-	watchTypes := []string{"scan_watch", "scope_landed", "watch_failed", "watch_kind_conflict", "new_host", "new_subdomain", "status_change"}
+	watchTypes := []string{"scan_watch", "scope_added", "scope_landed", "watch_failed", "watch_kind_conflict", "new_host", "new_subdomain", "status_change"}
 	deepOnlyTypes := []string{"redirect_change", "content_change", "monitor_escalation_started"}
 	for _, typ := range append(append([]string{}, watchTypes...), deepOnlyTypes...) {
 		if _, err := h.db.Exec(`INSERT INTO notifications(id,target_id,type,title,is_read) VALUES (?,'b-t',?,'t',0)`, "n-"+typ, typ); err != nil {

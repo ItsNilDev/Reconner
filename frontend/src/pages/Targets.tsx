@@ -203,13 +203,12 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
       scanHeaders[line.slice(0, colon).trim()] = line.slice(colon + 1).trim()
     }
     setSubmitting(true)
-    const payload = {
+    const basePayload = {
       name: form.name.trim(),
       description: form.description,
       tags: form.tags.split(',').map(t => t.trim()).filter(Boolean),
       priority: form.priority,
       notes: form.notes,
-      exclude_scope: form.exclude.trim(),
       scan_user_agent: form.scanUserAgent.trim(),
       scan_headers: scanHeaders,
     }
@@ -217,13 +216,13 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
       if (editTarget) {
         const next = form.domain.trim()
         await targetsApi.update(editTarget.id, {
-          ...payload,
+          ...basePayload,
           ...(next !== editTarget.domain ? { domain: next } : {}),
         })
         addToast('success', `${form.name.trim() || form.domain.trim()} updated`)
         setEditTarget(null)
       } else {
-        await targetsApi.create({ ...payload, domain: form.domain.trim() })
+        await targetsApi.create({ ...basePayload, exclude_scope: form.exclude.trim(), domain: form.domain.trim() })
         const hostCount = form.domain.split(/[\s,;]+/).filter(Boolean).length
         const addedLabel = form.name.trim() || (hostCount > 1 ? `${hostCount} targets` : form.domain.trim())
         addToast('success', `${addedLabel} added`)
@@ -574,16 +573,22 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
 							Reconner creates individually manageable web and network assets. A full URL stays a page seed; network assets accept a single IP, CIDR, or inclusive range such as <span className="font-mono">192.168.1.1-192.168.1.10</span>. Network modules appear only after choosing Network Scan.
             </p>
           </div>
-          <div>
-            <label className="label" htmlFor="project-exclude">Exclude (out of scope) — optional</label>
-            <textarea id="project-exclude" className="input resize-none font-mono text-xs" rows={2}
-              placeholder={"never scan these: dev.example.com, *.staging.example.com, 10.0.0.0/24, https://admin.example.com/"}
-              value={form.exclude} onChange={e => setForm({ ...form, exclude: e.target.value })} />
-            <p className="text-[10px] text-text-muted mt-1">
-              Excluded hosts/IPs/CIDRs/URLs are dropped before probing — nothing excluded is ever scanned or reported. Supports
-              <span className="font-mono"> *.wildcards</span> and CIDRs.
-            </p>
-          </div>
+          {!editTarget ? (
+            <div>
+              <label className="label" htmlFor="project-exclude">Exclude (out of scope) — optional</label>
+              <textarea id="project-exclude" className="input resize-none font-mono text-xs" rows={2}
+                placeholder={"never scan these: dev.example.com, *.staging.example.com, 10.0.0.0/24, https://admin.example.com/"}
+                value={form.exclude} onChange={e => setForm({ ...form, exclude: e.target.value })} />
+              <p className="text-[10px] text-text-muted mt-1">
+                Excluded hosts/IPs/CIDRs/URLs are dropped before probing — nothing excluded is ever scanned or reported. Supports
+                <span className="font-mono"> *.wildcards</span> and CIDRs.
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-border bg-surface-alt/40 p-2.5 text-[11px] text-text-muted">
+              Out-of-scope rules are managed in the project's <span className="font-medium text-text-secondary">Out-of-scope</span> card for concurrent-safe rule edits.
+            </div>
+          )}
           {editTarget?.managed_exclusions && editTarget.managed_exclusions.length > 0 && (
             <div className="rounded-lg border border-border bg-surface-alt/40 p-2.5">
               <p className="text-[11px] font-medium text-text-secondary">Program deny rules (managed by sync)</p>

@@ -55,6 +55,8 @@ export default function BountyPrograms() {
   const [detailTab, setDetailTab] = useState<'scope' | 'history'>('scope')
   const [assetSearch, setAssetSearch] = useState('')
   const [historyRevisions, setHistoryRevisions] = useState<ProgramRevision[]>([])
+  const [historyProgramNames, setHistoryProgramNames] = useState<Record<string, string>>({})
+  const [historyTotal, setHistoryTotal] = useState<number | undefined>(undefined)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
@@ -125,7 +127,7 @@ export default function BountyPrograms() {
   useEffect(() => { setProgramSelected(new Set()) }, [page])
 
   const openProgram = async (p: BountyProgram) => {
-    setDetailLoading(true); setDetail(p); setDetailTab('scope'); setHistoryRevisions([]); setHistoryLoading(false); setAssetSearch(''); setPaidOnly(false); setAssetLimit(100); setSelected(new Set()); setProjectName(p.name)
+    setDetailLoading(true); setDetail(p); setDetailTab('scope'); setHistoryRevisions([]); setHistoryProgramNames({}); setHistoryTotal(undefined); setHistoryHasMore(false); setHistoryLoading(false); setAssetSearch(''); setPaidOnly(false); setAssetLimit(100); setSelected(new Set()); setProjectName(p.name)
     try {
       const full = await bountyApi.get(p.id); setDetail(full)
       setSelected(new Set((full.assets || []).filter(a => a.active && a.in_scope && a.eligible_submission).map(a => a.id)))
@@ -140,10 +142,13 @@ export default function BountyPrograms() {
     let active = true
     setHistoryLoading(true)
     bountyApi.programHistory(progId, { limit: 50, offset: 0 })
-      .then(revs => {
+      .then(res => {
         if (!active) return
-        setHistoryRevisions(revs || [])
-        setHistoryHasMore((revs || []).length >= 50)
+        const rows = res?.revisions || []
+        setHistoryRevisions(rows)
+        setHistoryProgramNames(res?.program_names || {})
+        setHistoryHasMore(res?.has_more ?? (rows.length >= 50))
+        setHistoryTotal(res?.total)
       })
       .catch(e => { if (active) addToast('error', e instanceof Error ? e.message : 'Could not load program history') })
       .finally(() => { if (active) setHistoryLoading(false) })
@@ -155,11 +160,15 @@ export default function BountyPrograms() {
     setHistoryLoadingMore(true)
     const progId = detail.id
     bountyApi.programHistory(progId, { limit: 50, offset: historyRevisions.length })
-      .then(revs => {
+      .then(res => {
         if (detail?.id !== progId) return
-        const rows = revs || []
+        const rows = res?.revisions || []
         setHistoryRevisions(prev => [...prev, ...rows.filter(r => !prev.some(p => p.id === r.id))])
-        setHistoryHasMore(rows.length >= 50)
+        if (res?.program_names) {
+          setHistoryProgramNames(prev => ({ ...prev, ...res.program_names }))
+        }
+        setHistoryHasMore(res?.has_more ?? (rows.length >= 50))
+        if (res?.total !== undefined) setHistoryTotal(res.total)
       })
       .catch(e => addToast('error', e instanceof Error ? e.message : 'Could not load more program history'))
       .finally(() => setHistoryLoadingMore(false))
@@ -524,6 +533,8 @@ export default function BountyPrograms() {
               <div className="space-y-4">
                 <ProgramHistory
                   revisions={historyRevisions}
+                  programNames={historyProgramNames}
+                  totalCount={historyTotal}
                   loading={historyLoading}
                   emptyMessage="No scope revisions recorded for this program yet."
                   hasMore={historyHasMore}

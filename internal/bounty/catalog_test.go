@@ -1102,7 +1102,7 @@ func TestResolveScopeEventWatchOnlyMonitorAndScheduleNudge(t *testing.T) {
 		wantPaused   int
 	}{
 		{
-			name:       "future watch_next_run pulled forward",
+			name:       "future watch_next_run stagger preserved on auto-approve, pulled forward on manual resolve",
 			setupSQL:   `UPDATE targets SET watch_paused=0, watch_next_run=datetime('now', '+6 hours') WHERE id=?`,
 			wantNudged: true,
 			wantPaused: 0,
@@ -1195,12 +1195,8 @@ func TestResolveScopeEventWatchOnlyMonitorAndScheduleNudge(t *testing.T) {
 				t.Fatalf("watch_next_run = %q, want %q", afterNext, tc.wantNextRun)
 			}
 			if tc.wantNudged {
-				var dueNow int
-				if err := db.QueryRow(`SELECT CASE WHEN watch_next_run <= datetime('now', '+5 seconds') AND watch_next_run < ? THEN 1 ELSE 0 END FROM targets WHERE id=?`, beforeNext, projectID).Scan(&dueNow); err != nil {
-					t.Fatal(err)
-				}
-				if dueNow != 1 {
-					t.Fatalf("future watch_next_run was not pulled forward: before=%q after=%q", beforeNext, afterNext)
+				if afterNext != beforeNext {
+					t.Fatalf("auto-approve collapsed future watch_next_run stagger: before=%q after=%q", beforeNext, afterNext)
 				}
 			}
 
@@ -1675,5 +1671,473 @@ func TestListProgramHistoryAndListTargetHistory(t *testing.T) {
 	}
 	if tgtRevs[0].ID != progRevs[0].ID {
 		t.Fatalf("ListTargetHistory[0].ID=%q, want %q", tgtRevs[0].ID, progRevs[0].ID)
+	}
+}
+
+func TestCreateProjectUncheckedAssetsStaySuppressedOnResync(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	for _, watchOnly := range []bool{true, false} {
+		label := "deep"
+		if watchOnly {
+			label = "breadth"
+		}
+		t.Run(label, func(t *testing.T) {
+			p := Program{
+				Provider:   "hackerone",
+				ExternalID: "unchecked-" + label,
+				Handle:     "unchecked-" + label,
+				Name:       "Unchecked " + label,
+				Status:     "live",
+				Assets: []Asset{
+					{ExternalID: "u1", Identifier: "one." + label + ".test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "r1"},
+					{ExternalID: "u2", Identifier: "two." + label + ".test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "r2"},
+					{ExternalID: "u3", Identifier: "192.0.2.10", AssetType: "IP", InScope: true, EligibleSubmission: true, Active: true, RawHash: "r3"},
+					{ExternalID: "u4", Identifier: "Mobile App Notes", AssetType: "OTHER", InScope: true, EligibleSubmission: true, Active: true, RawHash: "r4"},
+				},
+			}
+			storeTestProgram(t, svc, &p)
+
+			projectID, err := svc.CreateProject(ctx, 0, p.ID, CreateProjectRequest{
+				Name:      "Unchecked " + label,
+				AssetIDs:  []string{p.Assets[0].ID},
+				WatchOnly: watchOnly,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Unchecked eligible web asset gets a durable reject decision.
+			var rejectCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_decisions WHERE target_id=? AND program_id=? AND LOWER(TRIM(identifier))=? AND decision='reject' AND event_type='added'`,
+				projectID, p.ID, "two."+label+".test").Scan(&rejectCount); err != nil {
+				t.Fatal(err)
+			}
+			if rejectCount != 1 {
+				t.Fatalf("unchecked asset reject decisions=%d, want 1", rejectCount)
+			}
+
+			// Reference asset never gets a decision; network asset only on Deep.
+			var refCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_decisions WHERE target_id=? AND identifier='Mobile App Notes'`, projectID).Scan(&refCount); err != nil {
+				t.Fatal(err)
+			}
+			if refCount != 0 {
+				t.Fatalf("reference asset recorded %d decisions, want 0", refCount)
+			}
+			var ipRejectCount int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_decisions WHERE target_id=? AND identifier='192.0.2.10' AND decision='reject'`, projectID).Scan(&ipRejectCount); err != nil {
+				t.Fatal(err)
+			}
+			wantIP := 1
+			if watchOnly {
+				wantIP = 0
+			}
+			if ipRejectCount != wantIP {
+				t.Fatalf("network asset reject decisions=%d, want %d", ipRejectCount, wantIP)
+			}
+
+			// Upstream metadata/case change on unchecked asset must keep it suppressed.
+			p.Assets[1].Identifier = "  TWO." + strings.ToUpper(label) + ".TEST  "
+			p.Assets[1].MaxSeverity = "critical"
+			p.Assets[1].RawHash = "r2-edited"
+			storeTestProgram(t, svc, &p)
+
+			var approvedAssets, events int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE target_id=? AND LOWER(TRIM(value))=?`, projectID, "two."+label+".test").Scan(&approvedAssets); err != nil {
+				t.Fatal(err)
+			}
+			if approvedAssets != 0 {
+				t.Fatalf("unchecked asset was resurrected into assets: count=%d", approvedAssets)
+			}
+			if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND LOWER(TRIM(identifier))=?`, projectID, "two."+label+".test").Scan(&events); err != nil {
+				t.Fatal(err)
+			}
+			if events != 0 {
+				t.Fatalf("unchecked asset created %d scope events, want 0", events)
+			}
+		})
+	}
+}
+
+func TestMultiProgramSameProviderNonStealingAndManualOwnership(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	progA := Program{
+		Provider:   "hackerone",
+		ExternalID: "multi-a",
+		Handle:     "multia",
+		Name:       "Multi A",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "a1", Identifier: "shared.multi.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "a1"},
+		},
+	}
+	storeTestProgram(t, svc, &progA)
+
+	progB := Program{
+		Provider:   "hackerone",
+		ExternalID: "multi-b",
+		Handle:     "multib",
+		Name:       "Multi B",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "b1", Identifier: "unique-b.multi.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "b1"},
+		},
+	}
+	storeTestProgram(t, svc, &progB)
+
+	projectID, err := svc.CreateProject(ctx, 0, progA.ID, CreateProjectRequest{
+		Name:      "Multi Owner",
+		AssetIDs:  []string{progA.Assets[0].ID},
+		WatchOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Link progB (same provider!) and insert a manual asset on the same project.
+	if _, err := db.Exec(`INSERT INTO project_programs(target_id,program_id,auto_sync,last_scope_hash,last_checked_at) VALUES(?,?,1,?,CURRENT_TIMESTAMP)`, projectID, progB.ID, progB.ScopeHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,monitor_enabled) VALUES('manual-row',?,'manual.multi.test','manual.multi.test','web','domain','manual','','approved',0)`, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now progB adds both shared.multi.test (case-varied) and manual.multi.test.
+	progB.Assets = append(progB.Assets,
+		Asset{ExternalID: "b2", Identifier: "SHARED.MULTI.TEST", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "b2"},
+		Asset{ExternalID: "b3", Identifier: "manual.multi.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "b3"},
+	)
+	storeTestProgram(t, svc, &progB)
+
+	var sharedSource, sharedSourceID string
+	if err := db.QueryRow(`SELECT source, source_id FROM assets WHERE target_id=? AND LOWER(TRIM(value))='shared.multi.test'`, projectID).Scan(&sharedSource, &sharedSourceID); err != nil {
+		t.Fatal(err)
+	}
+	if sharedSource != "bounty:hackerone" || sharedSourceID != progA.Assets[0].ID {
+		t.Fatalf("shared.multi.test ownership stolen: source=%q source_id=%q, want progA %q", sharedSource, sharedSourceID, progA.Assets[0].ID)
+	}
+	var manualSource, manualSourceID string
+	if err := db.QueryRow(`SELECT source, COALESCE(source_id,'') FROM assets WHERE id='manual-row'`).Scan(&manualSource, &manualSourceID); err != nil {
+		t.Fatal(err)
+	}
+	if manualSource != "manual" || manualSourceID != "" {
+		t.Fatalf("manual asset ownership stolen: source=%q source_id=%q", manualSource, manualSourceID)
+	}
+
+	var pendingB int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND program_id=? AND status='pending'`, projectID, progB.ID).Scan(&pendingB); err != nil {
+		t.Fatal(err)
+	}
+	if pendingB != 2 {
+		t.Fatalf("pending events for progB=%d, want 2", pendingB)
+	}
+
+	// Resync with no change must not duplicate pending events.
+	if err := svc.reconcileProject(ctx, projectID, progB.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND program_id=? AND status='pending'`, projectID, progB.ID).Scan(&pendingB); err != nil {
+		t.Fatal(err)
+	}
+	if pendingB != 2 {
+		t.Fatalf("resync duplicated pending events for progB=%d, want 2", pendingB)
+	}
+
+	// Approving progB's pending event for shared.multi.test must not overwrite progA's source_id.
+	var sharedEventID string
+	if err := db.QueryRow(`SELECT id FROM bounty_scope_events WHERE target_id=? AND program_id=? AND LOWER(TRIM(identifier))='shared.multi.test' AND status='pending'`, projectID, progB.ID).Scan(&sharedEventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ResolveScopeEvent(ctx, projectID, sharedEventID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT source_id FROM assets WHERE target_id=? AND LOWER(TRIM(value))='shared.multi.test'`, projectID).Scan(&sharedSourceID); err != nil {
+		t.Fatal(err)
+	}
+	if sharedSourceID != progA.Assets[0].ID {
+		t.Fatalf("ResolveScopeEvent overwrote progA source_id: got %q, want %q", sharedSourceID, progA.Assets[0].ID)
+	}
+	// Subsequent sync must not re-create the resolved pending event.
+	if err := svc.reconcileProject(ctx, projectID, progB.ID); err != nil {
+		t.Fatal(err)
+	}
+	var totalSharedEvents int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND program_id=? AND LOWER(TRIM(identifier))='shared.multi.test'`, projectID, progB.ID).Scan(&totalSharedEvents); err != nil {
+		t.Fatal(err)
+	}
+	if totalSharedEvents != 1 {
+		t.Fatalf("approved cross-program event recreated on resync: count=%d", totalSharedEvents)
+	}
+}
+
+func TestReconcileYesWeHackScopeTypeChangeAndZeroAssetSuspension(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	p := Program{
+		Provider:   "yeswehack",
+		ExternalID: "ywh-reconcile-1",
+		Handle:     "ywhreconcile",
+		Name:       "YWH Reconcile",
+		Status:     "live",
+		Assets: []Asset{
+			{
+				ExternalID:         hashJSON([]string{"app.ywh-reconcile.test", "web-application"}),
+				Identifier:         "app.ywh-reconcile.test",
+				AssetType:          "web-application",
+				InScope:            true,
+				EligibleSubmission: true,
+				MaxSeverity:        "high",
+				Active:             true,
+			},
+			{
+				ExternalID:         "net-1",
+				Identifier:         "192.0.2.99",
+				AssetType:          "ip",
+				InScope:            true,
+				EligibleSubmission: true,
+				Active:             true,
+			},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+
+	projectID, err := svc.CreateProject(ctx, 0, p.ID, CreateProjectRequest{
+		Name:     "YWH Reconcile",
+		AssetIDs: []string{p.Assets[0].ID, p.Assets[1].ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initialKind string
+	if err := db.QueryRow(`SELECT kind FROM targets WHERE id=?`, projectID).Scan(&initialKind); err != nil {
+		t.Fatal(err)
+	}
+	if initialKind != "mixed" {
+		t.Fatalf("initial targets.kind=%q, want mixed", initialKind)
+	}
+
+	// Change YesWeHack scope_type (ExternalID/ID changes, identifier matches case-insensitively).
+	p.Assets = []Asset{
+		{
+			ExternalID:         hashJSON([]string{"app.ywh-reconcile.test", "api"}),
+			Identifier:         "APP.YWH-RECONCILE.TEST",
+			AssetType:          "api",
+			InScope:            true,
+			EligibleSubmission: true,
+			MaxSeverity:        "critical",
+			Active:             true,
+		},
+		p.Assets[1],
+	}
+	storeTestProgram(t, svc, &p)
+
+	var modifiedCount, removedCount, addedCount int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND event_type='modified'`, projectID).Scan(&modifiedCount)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND event_type='removed'`, projectID).Scan(&removedCount)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND event_type='added'`, projectID).Scan(&addedCount)
+	if modifiedCount != 1 || removedCount != 0 || addedCount != 0 {
+		t.Fatalf("scope_type change events = modified:%d removed:%d added:%d, want 1/0/0", modifiedCount, removedCount, addedCount)
+	}
+	var assetStatus, assetSourceID string
+	if err := db.QueryRow(`SELECT approval_status, source_id FROM assets WHERE target_id=? AND LOWER(TRIM(value))='app.ywh-reconcile.test'`, projectID).Scan(&assetStatus, &assetSourceID); err != nil {
+		t.Fatal(err)
+	}
+	if assetStatus != "approved" || assetSourceID != p.Assets[0].ID {
+		t.Fatalf("updated asset status=%q source_id=%q, want approved / %q", assetStatus, assetSourceID, p.Assets[0].ID)
+	}
+
+	// Remove the IP asset upstream -> targets.kind must update from mixed to web.
+	p.Assets = p.Assets[:1]
+	storeTestProgram(t, svc, &p)
+	var afterNetKind string
+	if err := db.QueryRow(`SELECT kind FROM targets WHERE id=?`, projectID).Scan(&afterNetKind); err != nil {
+		t.Fatal(err)
+	}
+	if afterNetKind != "web" {
+		t.Fatalf("targets.kind after IP removal=%q, want web", afterNetKind)
+	}
+
+	// Remove the last remaining asset -> compliance suspension allowed down to 0 approved assets.
+	p.Assets[0].InScope = false
+	p.Assets[0].EligibleSubmission = false
+	storeTestProgram(t, svc, &p)
+	var approvedRemaining int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE target_id=? AND approval_status='approved'`, projectID).Scan(&approvedRemaining); err != nil {
+		t.Fatal(err)
+	}
+	if approvedRemaining != 0 {
+		t.Fatalf("approved assets after last upstream removal=%d, want 0", approvedRemaining)
+	}
+}
+
+func TestReconcileBreadthPendingEvents(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	p := Program{
+		Provider:   "hackerone",
+		ExternalID: "reconcile-switch-1",
+		Handle:     "reconcileswitch",
+		Name:       "ReconcileSwitch",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "a1", Identifier: "keep.switch.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, MaxSeverity: "medium", Active: true, RawHash: "k1"},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+
+	projectID, err := svc.CreateProject(ctx, 0, p.ID, CreateProjectRequest{
+		Name:     "ReconcileSwitch",
+		AssetIDs: []string{p.Assets[0].ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO target_exclusions(id,target_id,source,program_id,pattern) VALUES('ex-switch',?,'manual','','blocked.switch.test')`, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add eligible web, excluded web, and network IP, plus modify keep.switch.test while in Deep.
+	p.Assets[0].MaxSeverity = "critical"
+	p.Assets[0].RawHash = "k2"
+	p.Assets = append(p.Assets,
+		Asset{ExternalID: "a2", Identifier: "new.switch.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "n1"},
+		Asset{ExternalID: "a3", Identifier: "blocked.switch.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true, RawHash: "b1"},
+		Asset{ExternalID: "a4", Identifier: "192.0.2.77", AssetType: "IP", InScope: true, EligibleSubmission: true, Active: true, RawHash: "ip1"},
+	)
+	storeTestProgram(t, svc, &p)
+
+	// No-op while target is still Deep.
+	if err := svc.ReconcileBreadthPendingEvents(ctx, projectID); err != nil {
+		t.Fatal(err)
+	}
+	var pendingBefore int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM bounty_scope_events WHERE target_id=? AND status='pending'`, projectID).Scan(&pendingBefore)
+	if pendingBefore != 4 {
+		t.Fatalf("pending events while Deep=%d, want 4", pendingBefore)
+	}
+
+	// Flip target to Breadth with a future staggered watch_next_run and reconcile pending events.
+	if _, err := db.Exec(`UPDATE targets SET watch_only=1, watch_next_run=datetime('now', '+5 hours') WHERE id=?`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	var beforeNext string
+	_ = db.QueryRow(`SELECT watch_next_run FROM targets WHERE id=?`, projectID).Scan(&beforeNext)
+
+	if err := svc.ReconcileBreadthPendingEvents(ctx, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	var afterNext string
+	_ = db.QueryRow(`SELECT watch_next_run FROM targets WHERE id=?`, projectID).Scan(&afterNext)
+	if afterNext != beforeNext {
+		t.Fatalf("ReconcileBreadthPendingEvents altered stagger: before=%q after=%q", beforeNext, afterNext)
+	}
+
+	checkEvent := func(ident, wantStatus, wantSource string) {
+		t.Helper()
+		var st, src string
+		if err := db.QueryRow(`SELECT status, COALESCE(decision_source,'') FROM bounty_scope_events WHERE target_id=? AND identifier=?`, projectID, ident).Scan(&st, &src); err != nil {
+			t.Fatalf("query event %s: %v", ident, err)
+		}
+		if st != wantStatus || src != wantSource {
+			t.Fatalf("%s event=(%q, %q), want (%q, %q)", ident, st, src, wantStatus, wantSource)
+		}
+	}
+	checkEvent("new.switch.test", "approved", "auto")
+	checkEvent("keep.switch.test", "approved", "auto")
+	checkEvent("blocked.switch.test", "pending", "")
+	checkEvent("192.0.2.77", "pending", "")
+
+	var newMonitor int
+	var newStatus string
+	if err := db.QueryRow(`SELECT approval_status, monitor_enabled FROM assets WHERE target_id=? AND value='new.switch.test'`, projectID).Scan(&newStatus, &newMonitor); err != nil {
+		t.Fatal(err)
+	}
+	if newStatus != "approved" || newMonitor != 0 {
+		t.Fatalf("new.switch.test asset=(%q, %d), want (approved, 0)", newStatus, newMonitor)
+	}
+}
+
+func TestHistoryEnvelopeProgramNamesAndPagination(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	p1 := Program{
+		Provider:   "bugcrowd",
+		ExternalID: "env-1",
+		Handle:     "env1",
+		Name:       "Envelope One",
+		Status:     "live",
+		Assets:     []Asset{{ExternalID: "e1", Identifier: "a.env.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true}},
+	}
+	storeTestProgram(t, svc, &p1)
+	p2 := Program{
+		Provider:   "hackerone",
+		ExternalID: "env-2",
+		Handle:     "env2",
+		Name:       "Envelope Two",
+		Status:     "live",
+		Assets:     []Asset{{ExternalID: "e2", Identifier: "b.env.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true}},
+	}
+	storeTestProgram(t, svc, &p2)
+
+	projectID, err := svc.CreateProject(ctx, 0, p1.ID, CreateProjectRequest{
+		Name:      "EnvProject",
+		AssetIDs:  []string{p1.Assets[0].ID},
+		WatchOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Add an exclusion and an event referencing unlinked p2 to verify program_names includes them.
+	if _, err := db.Exec(`INSERT INTO target_exclusions(id,target_id,source,program_id,pattern) VALUES('ex-p2',?,'bounty',?,'deny.env.test')`, projectID, p2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO bounty_scope_events(id,target_id,program_id,event_type,identifier,old_json,new_json,status) VALUES('ev-p2',?,?, 'added', 'b.env.test', '{}', '{}', 'pending')`, projectID, p2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add 2 more revisions on p1 -> total 3.
+	p1.Assets = append(p1.Assets, Asset{ExternalID: "e3", Identifier: "c.env.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true})
+	storeTestProgram(t, svc, &p1)
+	p1.Assets = append(p1.Assets, Asset{ExternalID: "e4", Identifier: "d.env.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true})
+	storeTestProgram(t, svc, &p1)
+
+	progEnv1, err := svc.ListProgramHistoryEnvelope(ctx, p1.ID, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progEnv1.Total != 3 || !progEnv1.HasMore || progEnv1.Limit != 2 || progEnv1.Offset != 0 || len(progEnv1.Revisions) != 2 {
+		t.Fatalf("unexpected progEnv1: total=%d has_more=%v limit=%d offset=%d len=%d", progEnv1.Total, progEnv1.HasMore, progEnv1.Limit, progEnv1.Offset, len(progEnv1.Revisions))
+	}
+	if progEnv1.Events == nil || len(progEnv1.Events) != 0 {
+		t.Fatalf("program envelope events = %#v, want non-nil empty slice", progEnv1.Events)
+	}
+	if progEnv1.ProgramNames[p1.ID] != "Envelope One" {
+		t.Fatalf("program envelope program_names=%v", progEnv1.ProgramNames)
+	}
+
+	progEnv2, err := svc.ListProgramHistoryEnvelope(ctx, p1.ID, 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progEnv2.Total != 3 || progEnv2.HasMore || len(progEnv2.Revisions) != 1 {
+		t.Fatalf("unexpected progEnv2: total=%d has_more=%v len=%d", progEnv2.Total, progEnv2.HasMore, len(progEnv2.Revisions))
+	}
+
+	tgtEnv, err := svc.ListTargetHistoryEnvelope(ctx, projectID, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tgtEnv.HasLinkedProgram || tgtEnv.Total != 3 || !tgtEnv.HasMore || len(tgtEnv.Revisions) != 2 {
+		t.Fatalf("unexpected tgtEnv: linked=%v total=%d has_more=%v len=%d", tgtEnv.HasLinkedProgram, tgtEnv.Total, tgtEnv.HasMore, len(tgtEnv.Revisions))
+	}
+	if tgtEnv.ProgramNames[p1.ID] != "Envelope One" || tgtEnv.ProgramNames[p2.ID] != "Envelope Two" {
+		t.Fatalf("target envelope program_names missing expected entries: %v", tgtEnv.ProgramNames)
 	}
 }

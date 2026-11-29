@@ -647,7 +647,7 @@ func TestChangesFeedSourceAllowLists(t *testing.T) {
 		}
 	}
 
-	// Program scope rows come from bounty_scope_events: added -> scope_landed,
+	// Program scope rows come from bounty_scope_events: added -> scope_added,
 	// modified -> scope_modified, removed -> scope_removed. Other event types
 	// stay out of the feed.
 	scopeRows := []string{
@@ -750,8 +750,8 @@ func TestChangesFeedSourceAllowLists(t *testing.T) {
 	}
 	// Event type and decision state stay separate. A pending addition is still
 	// an addition; pending state is returned in scope_status.
-	if types["se-added"] != "scope_landed" || types["se-modified"] != "scope_modified" || types["se-removed"] != "scope_removed" {
-		t.Errorf("scope change types = %v, want landed/modified/removed", types)
+	if types["se-added"] != "scope_added" || types["se-modified"] != "scope_modified" || types["se-removed"] != "scope_removed" {
+		t.Errorf("scope change types = %v, want added/modified/removed", types)
 	}
 	for _, row := range env.Data {
 		if row.ID == "se-added" && row.ScopeStatus != "pending" {

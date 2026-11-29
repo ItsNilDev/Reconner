@@ -490,6 +490,31 @@ describe('ChangeLog scope event renderer', () => {
     expect(document.body.textContent).not.toContain('"in_scope"')
   })
 
+  it('renders scope_added bounty events cleanly alongside legacy scope_landed', async () => {
+    const scopeAdded: ChangeEntry = {
+      id: 'bounty-added', source: 'bounty', target_id: 't3', target_name: 'gamma.test',
+      task_id: '', url: 'api.gamma.test', change_type: 'scope_added',
+      category: 'assets', severity: 'info', seen: false,
+      old_value: '{}',
+      new_value: JSON.stringify({ identifier: 'api.gamma.test', in_scope: true, asset_type: 'domain' }),
+      program_id: 'Example Program',
+      scope_status: 'pending',
+      detected_at: '2026-01-06 10:00:00',
+    }
+    installFetch({ rows: [scopeAdded, legacyLanded] })
+    render(<MemoryRouter><ChangeLog /></MemoryRouter>)
+
+    fireEvent.click(screen.getByRole('button', { name: 'All history' }))
+    const addedSummary = 'api.gamma.test · Example Program · Added to program scope.'
+    const landedSummary = 'api.legacy.test · Example Program · Host landed.'
+    expect(await screen.findByText(addedSummary)).toBeInTheDocument()
+    expect(screen.getByText(landedSummary)).toBeInTheDocument()
+    expect(screen.getByText('Pending')).toBeInTheDocument()
+    expect(screen.getByText('Approved')).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('"identifier"')
+    expect(document.body.textContent).not.toContain('"in_scope"')
+  })
+
   it('renders the detail Drawer as a portal into document.body and closes on Escape', async () => {
     installFetch({ rows: [watchHost] })
     const { container } = render(<MemoryRouter><ChangeLog /></MemoryRouter>)

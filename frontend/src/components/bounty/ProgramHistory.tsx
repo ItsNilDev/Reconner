@@ -8,6 +8,7 @@ export interface ProgramHistoryProps {
   revisions: ProgramRevision[]
   events?: BountyScopeEvent[]
   programNames?: Record<string, string>
+  totalCount?: number
   loading?: boolean
   watchOnly?: boolean
   eventBusy?: string | null
@@ -74,6 +75,20 @@ function eventPriority(ev: BountyScopeEvent): number {
   return 3
 }
 
+function parseTimestampMs(value?: string | null): number {
+  if (!value) return NaN
+  const iso = value.includes('T') ? value : value.replace(' ', 'T') + 'Z'
+  return new Date(iso).getTime()
+}
+
+function isCompatibleEventKind(
+  itemKind: ProgramRevisionItem['kind'],
+  eventType: BountyScopeEvent['event_type'],
+): boolean {
+  if (itemKind === eventType) return true
+  return itemKind === 'modified' || eventType === 'modified'
+}
+
 function EventStatusBadge({ event }: { event: BountyScopeEvent }) {
   if (event.status === 'pending') return <Badge variant="medium">Pending</Badge>
   if (event.status === 'approved' && event.decision_source === 'auto') {
@@ -122,6 +137,7 @@ export function ProgramHistory({
   revisions,
   events = [],
   programNames,
+  totalCount,
   loading = false,
   eventBusy = null,
   onResolveEvent,
@@ -143,39 +159,88 @@ export function ProgramHistory({
     [scopeEvents],
   )
 
-  // Pick the highest-priority (pending first, then newest) event per (program_id, identifier),
-  // and bind it to the most recent matching revision item so action buttons are never duplicated.
+  // Bind each revision item to the best unconsumed event with the same
+  // (program_id, identifier) and matching/compatible kind closest in time to rev.recorded_at.
   const { itemEvents, unmatchedEvents } = useMemo(() => {
-    const byKey = new Map<string, BountyScopeEvent[]>()
+    const eventsByKey = new Map<string, BountyScopeEvent[]>()
     for (const ev of scopeEvents) {
       const k = eventKey(ev.program_id, ev.identifier)
-      const list = byKey.get(k)
+      const list = eventsByKey.get(k)
       if (list) list.push(ev)
-      else byKey.set(k, [ev])
+      else eventsByKey.set(k, [ev])
     }
-    for (const list of byKey.values()) {
-      list.sort((a, b) => {
-        const p = eventPriority(a) - eventPriority(b)
-        if (p !== 0) return p
-        return (b.detected_at || '').localeCompare(a.detected_at || '')
-      })
+
+    interface ItemCandidate {
+      itemKey: string
+      revIdx: number
+      itemKind: ProgramRevisionItem['kind']
+      revMs: number
+    }
+    const itemsByKey = new Map<string, ItemCandidate[]>()
+    for (let revIdx = 0; revIdx < revisions.length; revIdx++) {
+      const rev = revisions[revIdx]
+      const revMs = parseTimestampMs(rev.recorded_at)
+      const revItems = rev.items || []
+      for (let idx = 0; idx < revItems.length; idx++) {
+        const item = revItems[idx]
+        const k = eventKey(rev.program_id, item.identifier)
+        const entry: ItemCandidate = {
+          itemKey: `${rev.id}:${idx}`,
+          revIdx,
+          itemKind: item.kind,
+          revMs,
+        }
+        const list = itemsByKey.get(k)
+        if (list) list.push(entry)
+        else itemsByKey.set(k, [entry])
+      }
     }
 
     const assigned = new Map<string, BountyScopeEvent>()
     const matchedIds = new Set<string>()
-    const consumedKeys = new Set<string>()
 
-    for (const rev of revisions) {
-      for (let idx = 0; idx < (rev.items || []).length; idx++) {
-        const item = rev.items[idx]
-        const k = eventKey(rev.program_id, item.identifier)
-        if (consumedKeys.has(k)) continue
-        const candidates = byKey.get(k)
-        if (!candidates || candidates.length === 0) continue
-        const best = candidates[0]
-        assigned.set(`${rev.id}:${idx}`, best)
-        matchedIds.add(best.id)
-        consumedKeys.add(k)
+    for (const [k, itemList] of itemsByKey) {
+      const candidates = eventsByKey.get(k)
+      if (!candidates || candidates.length === 0) continue
+
+      const pairs: {
+        item: ItemCandidate
+        ev: BountyScopeEvent
+        kindMismatch: number
+        timeDiff: number
+      }[] = []
+
+      for (const item of itemList) {
+        for (const ev of candidates) {
+          if (!isCompatibleEventKind(item.itemKind, ev.event_type)) continue
+          const evMs = parseTimestampMs(ev.detected_at)
+          const timeDiff =
+            Number.isFinite(item.revMs) && Number.isFinite(evMs)
+              ? Math.abs(evMs - item.revMs)
+              : Number.MAX_SAFE_INTEGER
+          pairs.push({
+            item,
+            ev,
+            kindMismatch: item.itemKind === ev.event_type ? 0 : 1,
+            timeDiff,
+          })
+        }
+      }
+
+      pairs.sort((a, b) => {
+        if (a.kindMismatch !== b.kindMismatch) return a.kindMismatch - b.kindMismatch
+        if (a.timeDiff !== b.timeDiff) return a.timeDiff - b.timeDiff
+        const prio = eventPriority(a.ev) - eventPriority(b.ev)
+        if (prio !== 0) return prio
+        const det = (b.ev.detected_at || '').localeCompare(a.ev.detected_at || '')
+        if (det !== 0) return det
+        return a.item.revIdx - b.item.revIdx
+      })
+
+      for (const pair of pairs) {
+        if (assigned.has(pair.item.itemKey) || matchedIds.has(pair.ev.id)) continue
+        assigned.set(pair.item.itemKey, pair.ev)
+        matchedIds.add(pair.ev.id)
       }
     }
 
@@ -199,6 +264,11 @@ export function ProgramHistory({
       (rev.items || []).some((_, idx) => itemEvents.get(`${rev.id}:${idx}`)?.status === 'pending'),
     )
   }, [revisions, effectiveFilter, itemEvents])
+
+  const visibleUnmatched = useMemo(
+    () => (effectiveFilter === 'pending' ? unmatchedEvents.filter(e => e.status === 'pending') : unmatchedEvents),
+    [effectiveFilter, unmatchedEvents],
+  )
 
   if (loading) {
     return (
@@ -233,7 +303,7 @@ export function ProgramHistory({
                   : 'text-text-muted hover:text-text-primary',
               )}
             >
-              All ({revisions.length})
+              All ({totalCount ?? revisions.length})
             </button>
             <button
               type="button"
@@ -251,96 +321,66 @@ export function ProgramHistory({
         </div>
       )}
 
-      {unmatchedEvents.length > 0 && (
-        <div className="rounded-lg border border-severity-medium/30 bg-white/[.02] divide-y divide-white/[.05]">
-          {unmatchedEvents.map(ev => {
-            const progLabel = programNames?.[ev.program_id] || ev.program_id
-            const fields = scopeChangedFields(ev.old_json, ev.new_json)
-            return (
-              <div key={ev.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2.5">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <Badge variant={ev.event_type === 'removed' ? 'critical' : ev.event_type === 'added' ? 'low' : 'medium'}>
-                      {ev.event_type}
-                    </Badge>
-                    <code className="text-[11px] font-mono text-text-primary break-all">{ev.identifier}</code>
-                    <EventStatusBadge event={ev} />
-                  </div>
-                  <p className="text-[10px] text-text-muted">
-                    {progLabel ? `${progLabel} · ` : ''}Detected {timeAgo(ev.detected_at)}
-                  </p>
-                  {fields.length > 0 && (
-                    <div className="space-y-0.5 text-[10px] text-text-muted">
-                      {fields.map(f => (
-                        <div key={f.field} className="flex flex-wrap items-baseline gap-1">
-                          <span className="font-semibold">{f.field}:</span>
-                          <span className="text-severity-medium line-through">{f.before}</span>
-                          <span>→</span>
-                          <span className="text-severity-low">{f.after}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <EventActions event={ev} busy={eventBusy === ev.id} onResolveEvent={onResolveEvent} />
-              </div>
-            )
-          })}
-        </div>
-      )}
-
-      {visibleRevisions.length === 0 ? (
+      {visibleRevisions.length === 0 && visibleUnmatched.length === 0 ? (
         <p className="text-xs text-text-muted py-3">No revisions match the current filter.</p>
       ) : (
-        <div className="space-y-3">
-          {visibleRevisions.map(rev => {
-            const progName = programNames?.[rev.program_id] || rev.program_name || rev.program_id
-            const providerLabel = rev.provider ? (PROVIDER_LABEL[rev.provider] || rev.provider) : ''
-            const items = (rev.items || []).filter((_, idx) => {
-              if (effectiveFilter !== 'pending') return true
-              return itemEvents.get(`${rev.id}:${idx}`)?.status === 'pending'
-            })
-            const totalChanges = rev.added_count + rev.removed_count + rev.modified_count
+        <>
+          {visibleRevisions.length > 0 && (
+            <div className="space-y-3">
+              {visibleRevisions.map(rev => {
+                const progName = programNames?.[rev.program_id] || rev.program_name || rev.program_id
+                const providerLabel = rev.provider ? (PROVIDER_LABEL[rev.provider] || rev.provider) : ''
+                const items = (rev.items || []).filter((_, idx) => {
+                  if (effectiveFilter !== 'pending') return true
+                  return itemEvents.get(`${rev.id}:${idx}`)?.status === 'pending'
+                })
+                const addedCount =
+                  effectiveFilter === 'pending' ? items.filter(i => i.kind === 'added').length : rev.added_count
+                const removedCount =
+                  effectiveFilter === 'pending' ? items.filter(i => i.kind === 'removed').length : rev.removed_count
+                const modifiedCount =
+                  effectiveFilter === 'pending' ? items.filter(i => i.kind === 'modified').length : rev.modified_count
+                const totalChanges = addedCount + removedCount + modifiedCount
 
-            return (
-              <div key={rev.id} className="rounded-lg border border-border bg-white/[.02] overflow-hidden">
-                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-white/[.06] bg-white/[.02]">
-                  <div className="flex items-center gap-2 flex-wrap min-w-0">
-                    <span className="text-xs font-medium text-text-primary" title={rev.recorded_at}>
-                      {fmtDateTime(rev.recorded_at)}
-                    </span>
-                    {progName && (
-                      <span className="rounded border border-border bg-surface-alt px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
-                        {progName}
-                      </span>
-                    )}
-                    {providerLabel && (
-                      <span className="text-[10px] text-text-muted">{providerLabel}</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {rev.added_count > 0 && (
-                      <span className="rounded-full border border-severity-low/30 bg-severity-low/10 px-2 py-0.5 text-[10px] font-semibold text-severity-low tabular-nums">
-                        +{rev.added_count} added
-                      </span>
-                    )}
-                    {rev.removed_count > 0 && (
-                      <span className="rounded-full border border-severity-critical/30 bg-severity-critical/10 px-2 py-0.5 text-[10px] font-semibold text-severity-critical tabular-nums">
-                        -{rev.removed_count} removed
-                      </span>
-                    )}
-                    {rev.modified_count > 0 && (
-                      <span className="rounded-full border border-severity-medium/30 bg-severity-medium/10 px-2 py-0.5 text-[10px] font-semibold text-severity-medium tabular-nums">
-                        ~{rev.modified_count} modified
-                      </span>
-                    )}
-                    {totalChanges === 0 && (
-                      <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-text-muted">
-                        Baseline
-                      </span>
-                    )}
-                  </div>
-                </div>
+                return (
+                  <div key={rev.id} className="rounded-lg border border-border bg-white/[.02] overflow-hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-white/[.06] bg-white/[.02]">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <span className="text-xs font-medium text-text-primary" title={rev.recorded_at}>
+                          {fmtDateTime(rev.recorded_at)}
+                        </span>
+                        {progName && (
+                          <span className="rounded border border-border bg-surface-alt px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
+                            {progName}
+                          </span>
+                        )}
+                        {providerLabel && (
+                          <span className="text-[10px] text-text-muted">{providerLabel}</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {addedCount > 0 && (
+                          <span className="rounded-full border border-severity-low/30 bg-severity-low/10 px-2 py-0.5 text-[10px] font-semibold text-severity-low tabular-nums">
+                            +{addedCount} added
+                          </span>
+                        )}
+                        {removedCount > 0 && (
+                          <span className="rounded-full border border-severity-critical/30 bg-severity-critical/10 px-2 py-0.5 text-[10px] font-semibold text-severity-critical tabular-nums">
+                            -{removedCount} removed
+                          </span>
+                        )}
+                        {modifiedCount > 0 && (
+                          <span className="rounded-full border border-severity-medium/30 bg-severity-medium/10 px-2 py-0.5 text-[10px] font-semibold text-severity-medium tabular-nums">
+                            ~{modifiedCount} modified
+                          </span>
+                        )}
+                        {totalChanges === 0 && (
+                          <span className="rounded-full border border-border px-2 py-0.5 text-[10px] text-text-muted">
+                            Baseline
+                          </span>
+                        )}
+                      </div>
+                    </div>
 
                 {items.length > 0 ? (
                   <div className="divide-y divide-white/[.04] p-2 space-y-1.5">
@@ -371,7 +411,7 @@ export function ProgramHistory({
                                   paid
                                 </span>
                               )}
-                              {!item.in_scope && (
+                              {!item.in_scope && item.kind !== 'removed' && (
                                 <span className="text-[9px] rounded bg-severity-critical/10 px-1.5 py-0.5 text-severity-critical">
                                   out of scope
                                 </span>
@@ -411,9 +451,48 @@ export function ProgramHistory({
                   <p className="px-3 py-2 text-[11px] text-text-muted">Initial scope baseline recorded.</p>
                 )}
               </div>
-            )
-          })}
-        </div>
+                )
+              })}
+            </div>
+          )}
+          {visibleUnmatched.length > 0 && (
+            <div className="rounded-lg border border-severity-medium/30 bg-white/[.02] divide-y divide-white/[.05]">
+              {visibleUnmatched.map(ev => {
+                const progLabel = programNames?.[ev.program_id] || ev.program_id
+                const fields = scopeChangedFields(ev.old_json, ev.new_json)
+                return (
+                  <div key={ev.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2.5">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge variant={ev.event_type === 'removed' ? 'critical' : ev.event_type === 'added' ? 'low' : 'medium'}>
+                          {ev.event_type}
+                        </Badge>
+                        <code className="text-[11px] font-mono text-text-primary break-all">{ev.identifier}</code>
+                        <EventStatusBadge event={ev} />
+                      </div>
+                      <p className="text-[10px] text-text-muted">
+                        {progLabel ? `${progLabel} · ` : ''}Detected {timeAgo(ev.detected_at)}
+                      </p>
+                      {fields.length > 0 && (
+                        <div className="space-y-0.5 text-[10px] text-text-muted">
+                          {fields.map(f => (
+                            <div key={f.field} className="flex flex-wrap items-baseline gap-1">
+                              <span className="font-semibold">{f.field}:</span>
+                              <span className="text-severity-medium line-through">{f.before}</span>
+                              <span>→</span>
+                              <span className="text-severity-low">{f.after}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <EventActions event={ev} busy={eventBusy === ev.id} onResolveEvent={onResolveEvent} />
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
       )}
       {hasMore && onLoadMore && (
         <div className="flex justify-center pt-1">

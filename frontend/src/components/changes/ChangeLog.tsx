@@ -79,6 +79,7 @@ const FIELD_LABELS: Record<string, string> = {
   new_subdomain: 'New host',
   subdomain_removed: 'Host removed',
   host_status_change: 'Host status',
+  scope_added: 'Scope added',
   scope_landed: 'Scope landed',
   scope_modified: 'Scope modified',
   scope_removed: 'Scope removed',

@@ -274,6 +274,7 @@ func (s *Service) createProjectFromProgram(ctx context.Context, ownerID int64, p
 	for _, id := range req.AssetIDs {
 		selected[id] = true
 	}
+	selectedIdentifiers := map[string]bool{}
 	assets := []Asset{}
 	for _, a := range p.Assets {
 		if !a.Active || !a.InScope || !a.EligibleSubmission {
@@ -282,6 +283,7 @@ func (s *Service) createProjectFromProgram(ctx context.Context, ownerID int64, p
 		if len(selected) > 0 && !selected[a.ID] {
 			continue
 		}
+		selectedIdentifiers[normalizeScopeIdentifier(a.Identifier)] = true
 		assets = append(assets, a)
 	}
 	if len(assets) == 0 {
@@ -401,6 +403,31 @@ func (s *Service) createProjectFromProgram(ctx context.Context, ownerID int64, p
 		_, err = tx.ExecContext(ctx, `INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,monitor_enabled,metadata,updated_at)
 		VALUES(?,?,?,?,?,?,?,?, 'approved',?,?,CURRENT_TIMESTAMP)`, uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, "bounty:"+p.Provider, a.ID, assetMonitor, string(meta))
 		if err != nil {
+			return "", err
+		}
+	}
+	for _, a := range p.Assets {
+		if !a.Active || !a.InScope || !a.EligibleSubmission {
+			continue
+		}
+		if selected[a.ID] || selectedIdentifiers[normalizeScopeIdentifier(a.Identifier)] {
+			continue
+		}
+		kind := managedAssetKind(a)
+		if kind == "reference" {
+			continue
+		}
+		if req.WatchOnly && kind == "network" {
+			continue
+		}
+		ident := strings.TrimSpace(a.Identifier)
+		fingerprint := scopeDecisionKey(ident)
+		if _, err = tx.ExecContext(ctx, `INSERT INTO bounty_scope_decisions
+			(id,target_id,program_id,program_asset_id,event_type,identifier,fingerprint,decision,resolved_event_id)
+			VALUES(?,?,?,?,'added',?,?,'reject','')
+			ON CONFLICT(target_id,program_id,program_asset_id,event_type,fingerprint)
+			DO UPDATE SET decision='reject',resolved_event_id='',decided_at=CURRENT_TIMESTAMP`,
+			uuid.New().String(), targetID, p.ID, a.ID, ident, fingerprint); err != nil {
 			return "", err
 		}
 	}
@@ -684,6 +711,127 @@ func (s *Service) ListTargetHistory(ctx context.Context, targetID string, paging
 	return revs, hasLinked, err
 }
 
+func (s *Service) ListProgramHistoryEnvelope(ctx context.Context, programID string, paging ...int) (HistoryEnvelope, error) {
+	limit, offset := historyPaging(paging)
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_program_revisions WHERE program_id=?`, programID).Scan(&total); err != nil {
+		return HistoryEnvelope{}, err
+	}
+	revs, err := s.ListProgramHistory(ctx, programID, limit, offset)
+	if err != nil {
+		return HistoryEnvelope{}, err
+	}
+	if revs == nil {
+		revs = []ProgramRevision{}
+	}
+	programNames := map[string]string{}
+	var pid, pname string
+	if err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(NULLIF(TRIM(name),''), COALESCE(handle,'')) FROM bounty_programs WHERE id=?`, programID).Scan(&pid, &pname); err == nil && pid != "" && pname != "" {
+		programNames[pid] = pname
+	}
+	return HistoryEnvelope{
+		Revisions:    revs,
+		Events:       []ScopeEvent{},
+		ProgramNames: programNames,
+		Total:        total,
+		HasMore:      offset+len(revs) < total,
+		Limit:        limit,
+		Offset:       offset,
+	}, nil
+}
+
+func (s *Service) ListTargetHistoryEnvelope(ctx context.Context, targetID string, paging ...int) (HistoryEnvelope, error) {
+	var linkedCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_programs WHERE target_id=?`, targetID).Scan(&linkedCount); err != nil {
+		return HistoryEnvelope{}, err
+	}
+	hasLinked := linkedCount > 0
+	limit, offset := historyPaging(paging)
+
+	revs := []ProgramRevision{}
+	total := 0
+	if hasLinked {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)
+			FROM bounty_program_revisions r
+			JOIN project_programs pp ON pp.program_id=r.program_id
+			WHERE pp.target_id=?`, targetID).Scan(&total); err != nil {
+			return HistoryEnvelope{}, err
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.program_id,COALESCE(p.name,''),COALESCE(p.provider,''),
+			r.scope_hash,COALESCE(r.prev_scope_hash,''),r.added_count,r.removed_count,r.modified_count,
+			COALESCE(r.decision_source,'sync'),COALESCE(r.diff_json,'[]'),r.recorded_at
+			FROM bounty_program_revisions r
+			JOIN project_programs pp ON pp.program_id=r.program_id
+			LEFT JOIN bounty_programs p ON p.id=r.program_id
+			WHERE pp.target_id=?
+			ORDER BY r.recorded_at DESC, r.rowid DESC
+			LIMIT ? OFFSET ?`, targetID, limit, offset)
+		if err != nil {
+			return HistoryEnvelope{}, err
+		}
+		revs, err = scanProgramRevisions(rows)
+		rows.Close()
+		if err != nil {
+			return HistoryEnvelope{}, err
+		}
+	}
+
+	events, err := s.ListScopeEvents(ctx, targetID)
+	if err != nil {
+		return HistoryEnvelope{}, err
+	}
+	if events == nil {
+		events = []ScopeEvent{}
+	}
+
+	programNames := map[string]string{}
+	nameRows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(NULLIF(TRIM(name),''), COALESCE(handle,''))
+		FROM bounty_programs
+		WHERE id IN (
+			SELECT program_id FROM project_programs WHERE target_id=?
+			UNION
+			SELECT program_id FROM target_exclusions WHERE target_id=? AND source='bounty' AND COALESCE(program_id,'')<>''
+			UNION
+			SELECT program_id FROM bounty_scope_events WHERE target_id=? AND COALESCE(program_id,'')<>''
+		)`, targetID, targetID, targetID)
+	if err != nil {
+		return HistoryEnvelope{}, err
+	}
+	for nameRows.Next() {
+		var pid, pname string
+		if err := nameRows.Scan(&pid, &pname); err != nil {
+			nameRows.Close()
+			return HistoryEnvelope{}, err
+		}
+		if pid != "" && pname != "" {
+			programNames[pid] = pname
+		}
+	}
+	if err := nameRows.Err(); err != nil {
+		nameRows.Close()
+		return HistoryEnvelope{}, err
+	}
+	nameRows.Close()
+	for _, rev := range revs {
+		if rev.ProgramID != "" && rev.ProgramName != "" {
+			if _, ok := programNames[rev.ProgramID]; !ok {
+				programNames[rev.ProgramID] = rev.ProgramName
+			}
+		}
+	}
+
+	return HistoryEnvelope{
+		Revisions:        revs,
+		Events:           events,
+		ProgramNames:     programNames,
+		HasLinkedProgram: hasLinked,
+		Total:            total,
+		HasMore:          offset+len(revs) < total,
+		Limit:            limit,
+		Offset:           offset,
+	}, nil
+}
+
 func scanProgramRevisions(rows *sql.Rows) ([]ProgramRevision, error) {
 	out := []ProgramRevision{}
 	for rows.Next() {
@@ -864,7 +1012,10 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 
 	// JSON keeps the old state in the same bounty.Asset shape as new_json, so
 	// reviewers see one consistent diff structure for modified events.
-	existing := map[string]struct{ ID, Value, Status, Raw, JSON string }{}
+	type existingScopeAsset struct {
+		ID, Value, Status, Raw, JSON string
+	}
+	existing := map[string]existingScopeAsset{}
 	staleNonWeb := []string{}
 	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.source_id,a.value,a.approval_status,a.metadata,
 		COALESCE(b.asset_type,''),COALESCE(b.identifier,'')
@@ -890,7 +1041,7 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 			oldAsset := Asset{
 				ID: sid, Identifier: value, AssetType: bType, RawHash: raw,
 				ProgramID: programID, Active: true, InScope: true, EligibleSubmission: true,
-				IsWildcard: strings.HasPrefix(value, "*."),
+				IsWildcard: strings.HasPrefix(strings.TrimSpace(value), "*."),
 			}
 			if v, ok := m["eligible_bounty"].(bool); ok {
 				oldAsset.EligibleBounty = v
@@ -901,13 +1052,67 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 			if v, ok := m["instruction"].(string); ok {
 				oldAsset.Instruction = v
 			}
-			existing[sid] = struct{ ID, Value, Status, Raw, JSON string }{id, value, status, raw, mustJSON(oldAsset)}
+			existing[sid] = existingScopeAsset{id, value, status, raw, mustJSON(oldAsset)}
 		}
 	}
 	rows.Close()
 	for _, id := range staleNonWeb {
 		_, _ = s.db.ExecContext(ctx, `UPDATE assets SET approval_status='suspended',monitor_enabled=0,updated_at=CURRENT_TIMESTAMP WHERE id=?`, id)
 	}
+
+	// Match existing vs p.Assets by source_id first, then by normalized identifier
+	// for any unmatched existing row belonging to this programID (e.g. YesWeHack
+	// scope_type changes regenerate a.ID for the same identifier).
+	matchedSID := make(map[string]bool, len(existing))
+	matchedIdx := make(map[int]bool, len(p.Assets))
+	for i, a := range p.Assets {
+		if !a.Active || !a.InScope || !a.EligibleSubmission || !assetutil.IsTrackableScopeAsset(a.AssetType, a.Identifier) {
+			continue
+		}
+		if _, ok := existing[a.ID]; ok {
+			matchedSID[a.ID] = true
+			matchedIdx[i] = true
+		}
+	}
+	unmatchedByIdent := make(map[string]string)
+	for sid, old := range existing {
+		if matchedSID[sid] {
+			continue
+		}
+		key := normalizeScopeIdentifier(old.Value)
+		if key == "" {
+			continue
+		}
+		if prevSID, exists := unmatchedByIdent[key]; !exists || (existing[prevSID].Status == "suspended" && old.Status != "suspended") {
+			unmatchedByIdent[key] = sid
+		}
+	}
+	for i, a := range p.Assets {
+		if matchedIdx[i] || !assetutil.IsTrackableScopeAsset(a.AssetType, a.Identifier) {
+			continue
+		}
+		if !a.Active || !a.InScope || !a.EligibleSubmission {
+			continue
+		}
+		key := normalizeScopeIdentifier(a.Identifier)
+		if key == "" {
+			continue
+		}
+		oldSID, ok := unmatchedByIdent[key]
+		if !ok {
+			continue
+		}
+		delete(unmatchedByIdent, key)
+		matchedSID[oldSID] = true
+		matchedIdx[i] = true
+		old := existing[oldSID]
+		if _, err := s.db.ExecContext(ctx, `UPDATE assets SET source_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`, a.ID, old.ID, targetID); err != nil {
+			return err
+		}
+		delete(existing, oldSID)
+		existing[a.ID] = old
+	}
+
 	current := map[string]Asset{}
 	added, removed, modified := 0, 0, 0
 	for _, a := range p.Assets {
@@ -946,10 +1151,13 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 						}
 						continue
 					}
-					if err := s.autoApproveBreadthAddition(ctx, targetID, p, a, newJSON, fingerprint, isSuspended); err != nil {
+					created, err := s.autoApproveBreadthAddition(ctx, targetID, p, a, newJSON, fingerprint, isSuspended)
+					if err != nil {
 						return err
 					}
-					added++
+					if created {
+						added++
+					}
 				} else if old.Raw != "" && old.Raw != a.RawHash {
 					if managedAssetKind(a) != "web" {
 						if s.createScopeEvent(ctx, targetID, p.ID, a.ID, "modified", a.Identifier, old.JSON, mustJSON(a), a.RawHash) {
@@ -993,6 +1201,11 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 			if s.createScopeEvent(ctx, targetID, p.ID, sid, "removed", old.Value, old.JSON, "{}") {
 				removed++
 			}
+		}
+	}
+	if added+removed+modified+len(staleNonWeb) > 0 {
+		if err := s.syncTargetKind(ctx, targetID); err != nil {
+			return err
 		}
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE project_programs SET last_scope_hash=?,last_checked_at=CURRENT_TIMESTAMP WHERE target_id=? AND program_id=?`, p.ScopeHash, targetID, p.ID)
@@ -1043,10 +1256,99 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 	return nil
 }
 
-func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID string, p Program, a Asset, newJSON, fingerprint string, isSuspended bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func normalizeScopeIdentifier(identifier string) string {
+	return strings.ToLower(strings.TrimSpace(identifier))
+}
+
+// syncTargetKind recomputes targets.kind from non-suspended scannable assets
+// without importing api. If no non-suspended scannable assets remain, kind is
+// left unchanged.
+func (s *Service) syncTargetKind(ctx context.Context, targetID string) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT COALESCE(kind,''), COALESCE(asset_type,''), COALESCE(value,'')
+		FROM assets
+		WHERE target_id=? AND COALESCE(approval_status,'approved')!='suspended'`, targetID)
 	if err != nil {
 		return err
+	}
+	defer rows.Close()
+
+	count := 0
+	hasWeb, hasNetwork := false, false
+	for rows.Next() {
+		var kind, assetType, value string
+		if err := rows.Scan(&kind, &assetType, &value); err != nil {
+			return err
+		}
+		at := strings.ToLower(strings.TrimSpace(assetType))
+		switch at {
+		case "app_store", "android", "ios", "hardware", "source_code", "other", "reference":
+			continue
+		case "cidr", "ip", "network", "ip_address", "range":
+			count++
+			hasNetwork = true
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "reference":
+			continue
+		case "network":
+			count++
+			hasNetwork = true
+		case "mixed":
+			count++
+			hasWeb, hasNetwork = true, true
+		case "web":
+			count++
+			hasWeb = true
+		default:
+			if assetutil.IsScannableWebAsset(assetType, value) {
+				count++
+				hasWeb = true
+			} else if assetutil.IsTrackableScopeAsset(assetType, value) {
+				count++
+				hasNetwork = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	newKind := "web"
+	switch {
+	case hasWeb && hasNetwork:
+		newKind = "mixed"
+	case hasNetwork:
+		newKind = "network"
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE targets SET kind=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND COALESCE(kind,'')<>?`, newKind, targetID, newKind)
+	return err
+}
+
+func isOwnedByOtherAsset(existingSource, existingProgramID, currentProgramID string) bool {
+	if existingSource == "manual" {
+		return true
+	}
+	if existingProgramID != "" && existingProgramID != currentProgramID {
+		return true
+	}
+	if existingSource != "" && !strings.HasPrefix(existingSource, "bounty:") {
+		return true
+	}
+	return false
+}
+
+func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID string, p Program, a Asset, newJSON, fingerprint string, isSuspended bool) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
 	}
 	defer tx.Rollback()
 
@@ -1059,70 +1361,87 @@ func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID strin
 		"instruction":     a.Instruction,
 		"decision_source": "auto",
 	})
-	// Never re-own an asset that belongs to the operator or another program.
-	// Those rows stay untouched and the change is queued for review instead.
-	var existingSource string
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(source,'') FROM assets WHERE target_id=? AND value=?`, targetID, a.Identifier).Scan(&existingSource)
+	// Never re-own an asset that belongs to the operator or another program
+	// (even on the same provider). Those rows stay untouched and the change is
+	// queued for review instead.
+	var existingID, existingSource, existingProgramID string
+	err = tx.QueryRowContext(ctx, `SELECT a.id, COALESCE(a.source,''), COALESCE(b.program_id,'')
+		FROM assets a
+		LEFT JOIN bounty_program_assets b ON b.id = a.source_id
+		WHERE a.target_id=? AND LOWER(TRIM(a.value))=LOWER(TRIM(?))
+		LIMIT 1`, targetID, a.Identifier).Scan(&existingID, &existingSource, &existingProgramID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return false, err
 	}
-	ownedSource := "bounty:" + p.Provider
-	if existingSource != "" && existingSource != ownedSource && existingSource != "watch:scope" {
-		_, err = tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
-			id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash)
-			SELECT ?,?,?,?,'added',?,'{}',?, 'pending',?,?
-			WHERE NOT EXISTS (SELECT 1 FROM bounty_scope_events WHERE target_id=? AND program_asset_id=? AND event_type='added' AND status='pending')`,
-			uuid.New().String(), targetID, p.ID, a.ID, a.Identifier, newJSON, fingerprint, a.RawHash, targetID, a.ID)
-		if err != nil {
-			return err
+	if err == nil && isOwnedByOtherAsset(existingSource, existingProgramID, p.ID) {
+		var decided int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_scope_decisions WHERE target_id=? AND program_id=? AND program_asset_id=? AND event_type='added' AND fingerprint=?`,
+			targetID, p.ID, a.ID, fingerprint).Scan(&decided); err != nil {
+			return false, err
 		}
-		return tx.Commit()
+		if decided > 0 {
+			return false, tx.Commit()
+		}
+		var pendingID, pendingHash string
+		if err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(proposed_hash,'') FROM bounty_scope_events
+			WHERE target_id=? AND program_asset_id=? AND event_type='added' AND status='pending'
+			ORDER BY detected_at DESC LIMIT 1`, targetID, a.ID).Scan(&pendingID, &pendingHash); err == nil {
+			if pendingHash != "" && pendingHash == fingerprint {
+				return false, tx.Commit()
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status='superseded' WHERE id=?`, pendingID); err != nil {
+				return false, err
+			}
+		}
+		eventID := uuid.New().String()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
+			id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash)
+			VALUES(?,?,?,?,'added',?,'{}',?,'pending',?,?)`,
+			eventID, targetID, p.ID, a.ID, a.Identifier, newJSON, fingerprint, a.RawHash); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		if s.onScopeEvent != nil {
+			s.onScopeEvent(ctx, targetID, p.ID, eventID, "added", a.Identifier)
+		}
+		return true, nil
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO assets(
-		id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?, 'approved',0,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-		ON CONFLICT(target_id,value) DO UPDATE SET
-			value=excluded.value,
-			kind=excluded.kind,
-			asset_type=excluded.asset_type,
-			source=excluded.source,
-			source_id=excluded.source_id,
-			approval_status='approved',
-			monitor_enabled=0,
-			metadata=excluded.metadata,
-			created_at=assets.created_at,
-			updated_at=CURRENT_TIMESTAMP
-		WHERE assets.source = excluded.source`,
-		uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
-		"bounty:"+p.Provider, a.ID, string(metaJSON))
-	if err != nil {
-		return err
-	}
-	if affected, err := res.RowsAffected(); err != nil {
-		return err
-	} else if affected == 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE assets SET source='bounty:'||?, source_id=?, kind=?, asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END,
-			approval_status='approved', initial_import=0, monitor_enabled=0, metadata=?, created_at=assets.created_at, updated_at=CURRENT_TIMESTAMP
-			WHERE target_id=? AND value=? AND source='watch:scope'`, p.Provider, a.ID, managedAssetKind(a), a.AssetType, string(metaJSON), targetID, a.Identifier); err != nil {
-			return err
+	if err == nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE assets SET
+			name=?, value=?, kind=?, asset_type=?, source=?, source_id=?,
+			approval_status='approved', monitor_enabled=0, metadata=?, updated_at=CURRENT_TIMESTAMP
+			WHERE id=?`,
+			a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
+			"bounty:"+p.Provider, a.ID, string(metaJSON), existingID); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO assets(
+			id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,created_at,updated_at)
+			VALUES(?,?,?,?,?,?,?,?, 'approved',0,0,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+			uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
+			"bounty:"+p.Provider, a.ID, string(metaJSON)); err != nil {
+			return false, err
 		}
 	}
 	if isSuspended {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND value<>? AND COALESCE(source,'')<>'watch:scope'`,
+		if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND LOWER(TRIM(value))<>LOWER(TRIM(?))`,
 			targetID, a.ID, a.Identifier); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status='superseded'
 		WHERE target_id=? AND program_asset_id=? AND event_type='added' AND status='pending'`, targetID, a.ID); err != nil {
-		return err
+		return false, err
 	}
 	eventID := uuid.New().String()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_events(
 		id,target_id,program_id,program_asset_id,event_type,identifier,old_json,new_json,status,proposed_hash,proposed_raw_hash,decision_source,detected_at,resolved_at)
 		VALUES(?,?,?,?,?,?, '{}', ?, 'approved', ?, ?, 'auto', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
 		eventID, targetID, p.ID, a.ID, "added", a.Identifier, newJSON, fingerprint, a.RawHash); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO bounty_scope_decisions
 		(id,target_id,program_id,program_asset_id,event_type,identifier,fingerprint,decision,resolved_event_id)
@@ -1130,26 +1449,15 @@ func (s *Service) autoApproveBreadthAddition(ctx context.Context, targetID strin
 		ON CONFLICT(target_id,program_id,program_asset_id,event_type,fingerprint)
 		DO UPDATE SET decision='approve',resolved_event_id=excluded.resolved_event_id,decided_at=CURRENT_TIMESTAMP`,
 		uuid.New().String(), targetID, p.ID, a.ID, a.Identifier, fingerprint, eventID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE targets
-		SET watch_next_run = datetime('now'), updated_at = CURRENT_TIMESTAMP
-		WHERE id = ?
-		  AND COALESCE(watch_only, 0) = 1
-		  AND COALESCE(watch_paused, 0) = 0
-		  AND watch_next_run IS NOT NULL
-		  AND watch_next_run > datetime('now')
-	`, targetID); err != nil {
-		return err
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return false, err
 	}
 	if s.onScopeEvent != nil {
 		s.onScopeEvent(ctx, targetID, p.ID, eventID, "added", a.Identifier)
 	}
-	return nil
+	return true, nil
 }
 
 func (s *Service) autoApproveBreadthModification(ctx context.Context, targetID string, p Program, a Asset, assetRowID, oldJSON string) error {
@@ -1169,24 +1477,16 @@ func (s *Service) autoApproveBreadthModification(ctx context.Context, targetID s
 	}
 	defer tx.Rollback()
 
-	res, err := tx.ExecContext(ctx, `UPDATE assets
-		SET name=?, value=?, kind=?, asset_type=?, metadata=?, updated_at=CURRENT_TIMESTAMP
-		WHERE id=? AND COALESCE(source,'') <> 'watch:scope'`,
-		a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, string(metaJSON), assetRowID)
+	_, err = tx.ExecContext(ctx, `UPDATE assets
+		SET name=?, value=?, kind=?, asset_type=?, source_id=?, metadata=?, updated_at=CURRENT_TIMESTAMP
+		WHERE id=?`,
+		a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, a.ID, string(metaJSON), assetRowID)
 	if err != nil {
 		return err
 	}
-	if affected, err := res.RowsAffected(); err != nil {
-		return err
-	} else if affected == 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE assets SET asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END, updated_at=CURRENT_TIMESTAMP
-			WHERE id=? AND source='watch:scope'`, a.AssetType, assetRowID); err != nil {
-			return err
-		}
-	}
 	// An upstream rename must not leave the old identifier approved as a second
 	// scope asset (which would later emit a spurious "removed" event).
-	if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND value<>? AND COALESCE(source,'') <> 'watch:scope'`,
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND LOWER(TRIM(value))<>LOWER(TRIM(?))`,
 		targetID, a.ID, a.Identifier); err != nil {
 		return err
 	}
@@ -1217,7 +1517,6 @@ func (s *Service) autoApproveBreadthModification(ctx context.Context, targetID s
 	}
 	return nil
 }
-
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 // programDenyRules rebuilds the active out-of-scope rules a program contributes.
@@ -1291,14 +1590,15 @@ func scopeDecisionKey(identifier string) string {
 // the target/program. Breadth auto-approval must honour it for additions,
 // modifications and suspended reactivations alike.
 func (s *Service) hasRejectDecision(ctx context.Context, targetID, programID, identifier, sourceID string) bool {
-	if strings.TrimSpace(identifier) == "" && sourceID == "" {
+	trimmed := strings.TrimSpace(identifier)
+	if trimmed == "" && sourceID == "" {
 		return false
 	}
 	var n int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bounty_scope_decisions
 		WHERE target_id=? AND program_id=? AND decision='reject' AND event_type='added'
-		  AND (LOWER(identifier)=LOWER(?) OR (program_asset_id<>'' AND program_asset_id=?))`,
-		targetID, programID, strings.TrimSpace(identifier), sourceID).Scan(&n)
+		  AND (LOWER(TRIM(identifier))=LOWER(TRIM(?)) OR (program_asset_id<>'' AND program_asset_id=?))`,
+		targetID, programID, trimmed, sourceID).Scan(&n)
 	return n > 0
 }
 
@@ -1355,8 +1655,15 @@ func (s *Service) createScopeEvent(ctx context.Context, targetID, programID, ass
 }
 
 func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, decision string) error {
+	return s.resolveScopeEventWithSource(ctx, targetID, eventID, decision, "manual")
+}
+
+func (s *Service) resolveScopeEventWithSource(ctx context.Context, targetID, eventID, decision, decisionSource string) error {
 	if decision != "approve" && decision != "reject" {
 		return fmt.Errorf("decision must be approve or reject")
+	}
+	if decisionSource == "" {
+		decisionSource = "manual"
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1403,28 +1710,42 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 			if proposedRawHash != "" && proposedRawHash != a.RawHash {
 				return fmt.Errorf("scope changed since this proposal; refresh the program and review the new event")
 			}
-			meta := map[string]any{"raw_hash": a.RawHash, "eligible_bounty": bounty == 1, "max_severity": a.MaxSeverity, "instruction": a.Instruction, "decision_source": "manual"}
+			meta := map[string]any{"raw_hash": a.RawHash, "eligible_bounty": bounty == 1, "max_severity": a.MaxSeverity, "instruction": a.Instruction, "decision_source": decisionSource}
 			metaJSON, _ := json.Marshal(meta)
 			assetMonitorEnabled := 1
 			if watchOnly == 1 {
 				assetMonitorEnabled = 0
 			}
-			// The upsert must NOT rewrite a row the watch tier landed
-			// (source='watch:scope'): that row is the operator's landed scope
-			// and keeps its own source, asset_type and metadata. The WHERE on
-			// the conflict clause leaves the landed row untouched.
-			res, err := tx.ExecContext(ctx, `INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,updated_at) VALUES(?,?,?,?,?,?, 'bounty:catalog',?,'approved',0,?,?,CURRENT_TIMESTAMP) ON CONFLICT(target_id,value) DO UPDATE SET value=excluded.value,kind=excluded.kind,asset_type=excluded.asset_type,source='bounty:catalog',source_id=excluded.source_id,approval_status='approved',monitor_enabled=excluded.monitor_enabled,metadata=excluded.metadata,created_at=assets.created_at,updated_at=CURRENT_TIMESTAMP WHERE assets.source <> 'watch:scope'`, uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, a.ID, assetMonitorEnabled, string(metaJSON))
-			if err != nil {
+			var existingID, existingSource, existingProgramID string
+			err = tx.QueryRowContext(ctx, `SELECT a.id, COALESCE(a.source,''), COALESCE(b.program_id,'')
+				FROM assets a
+				LEFT JOIN bounty_program_assets b ON b.id = a.source_id
+				WHERE a.target_id=? AND LOWER(TRIM(a.value))=LOWER(TRIM(?))
+				LIMIT 1`, targetID, a.Identifier).Scan(&existingID, &existingSource, &existingProgramID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if affected, err := res.RowsAffected(); err != nil {
-				return err
-			} else if affected == 0 {
-				if _, err := tx.ExecContext(ctx, `UPDATE assets SET source='bounty:catalog', source_id=?, kind=?, asset_type=CASE WHEN asset_type='subdomain' THEN ? ELSE asset_type END, approval_status='approved', initial_import=0, metadata=?, created_at=assets.created_at, updated_at=CURRENT_TIMESTAMP WHERE target_id=? AND value=? AND source='watch:scope'`, a.ID, managedAssetKind(a), a.AssetType, string(metaJSON), targetID, a.Identifier); err != nil {
+			// Never overwrite a manual asset or an asset owned by a different program.
+			if err == nil && isOwnedByOtherAsset(existingSource, existingProgramID, a.ProgramID) {
+				// Keep the existing asset row and its source_id untouched.
+			} else if err == nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE assets SET
+					name=?, value=?, kind=?, asset_type=?, source='bounty:catalog', source_id=?,
+					approval_status='approved', monitor_enabled=?, metadata=?, updated_at=CURRENT_TIMESTAMP
+					WHERE id=?`,
+					a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType, a.ID,
+					assetMonitorEnabled, string(metaJSON), existingID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO assets(id,target_id,name,value,kind,asset_type,source,source_id,approval_status,initial_import,monitor_enabled,metadata,updated_at)
+					VALUES(?,?,?,?,?,?, 'bounty:catalog',?,'approved',0,?,?,CURRENT_TIMESTAMP)`,
+					uuid.New().String(), targetID, a.Identifier, a.Identifier, managedAssetKind(a), a.AssetType,
+					a.ID, assetMonitorEnabled, string(metaJSON)); err != nil {
 					return err
 				}
 			}
-			if watchOnly == 1 && managedAssetKind(a) == "web" {
+			if decisionSource == "manual" && watchOnly == 1 && managedAssetKind(a) == "web" {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE targets
 					SET watch_next_run = datetime('now'), updated_at = CURRENT_TIMESTAMP
@@ -1461,9 +1782,9 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 		return err
 	}
 	if decision == "approve" && eventType == "modified" {
-		// The upsert above inserts the new identifier. Remove any older
+		// The upsert above updates or inserts the new identifier. Remove any older
 		// catalog row for the same upstream asset so a rename leaves one row.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND value<>? AND COALESCE(source,'')<>'watch:scope'`, targetID, assetID, identifier); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM assets WHERE target_id=? AND source_id=? AND LOWER(TRIM(value))<>LOWER(TRIM(?))`, targetID, assetID, identifier); err != nil {
 			return err
 		}
 	}
@@ -1471,7 +1792,7 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 	if decision == "approve" {
 		resolved = "approved"
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status=?,decision_source=CASE WHEN ?='approved' THEN 'manual' ELSE decision_source END,resolved_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`, resolved, resolved, eventID, targetID)
+	_, err = tx.ExecContext(ctx, `UPDATE bounty_scope_events SET status=?,decision_source=CASE WHEN ?='approved' THEN ? ELSE decision_source END,resolved_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`, resolved, resolved, decisionSource, eventID, targetID)
 	if err != nil {
 		return err
 	}
@@ -1483,6 +1804,93 @@ func (s *Service) ResolveScopeEvent(ctx context.Context, targetID, eventID, deci
 	// would reverse the operator's decision and queue a scan.
 	if decision == "approve" && s.onScopeEvent != nil {
 		s.onScopeEvent(ctx, targetID, programID, eventID, eventType, identifier)
+	}
+	return nil
+}
+
+// ReconcileBreadthPendingEvents auto-approves eligible pending web scope events
+// when a project is switched from Deep to Breadth coverage. Excluded assets,
+// network assets, rejected identifiers, and non-auto-synced programs stay untouched.
+func (s *Service) ReconcileBreadthPendingEvents(ctx context.Context, targetID string) error {
+	var watchOnly int
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(watch_only,0) FROM targets WHERE id=?`, targetID).Scan(&watchOnly); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if watchOnly != 1 {
+		return nil
+	}
+	excl, err := scanner.LoadExclusionsE(ctx, s.db, targetID)
+	if err != nil {
+		return err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT e.id, e.program_id, COALESCE(e.program_asset_id,''), e.event_type, e.identifier,
+			COALESCE(b.asset_type,''), COALESCE(b.identifier,''),
+			COALESCE(b.active,0), COALESCE(b.in_scope,0), COALESCE(b.eligible_submission,0),
+			COALESCE(e.proposed_raw_hash,''), COALESCE(b.raw_hash,'')
+		FROM bounty_scope_events e
+		JOIN project_programs pp ON pp.target_id = e.target_id AND pp.program_id = e.program_id AND pp.auto_sync = 1
+		JOIN bounty_program_assets b ON b.id = e.program_asset_id
+		WHERE e.target_id = ?
+		  AND e.status = 'pending'
+		  AND e.event_type IN ('added', 'modified')
+		ORDER BY e.detected_at ASC, e.rowid ASC`, targetID)
+	if err != nil {
+		return err
+	}
+	type pendingCandidate struct {
+		id, programID, programAssetID, eventType, identifier string
+		assetType, assetIdentifier                         string
+		active, inScope, eligibleSubmission                  int
+		proposedRawHash, currentRawHash                      string
+	}
+	var candidates []pendingCandidate
+	for rows.Next() {
+		var c pendingCandidate
+		if err := rows.Scan(&c.id, &c.programID, &c.programAssetID, &c.eventType, &c.identifier,
+			&c.assetType, &c.assetIdentifier, &c.active, &c.inScope, &c.eligibleSubmission,
+			&c.proposedRawHash, &c.currentRawHash); err != nil {
+			rows.Close()
+			return err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	approvedAny := false
+	for _, c := range candidates {
+		if c.active != 1 || c.inScope != 1 || c.eligibleSubmission != 1 {
+			continue
+		}
+		if managedAssetKind(Asset{AssetType: c.assetType, Identifier: c.assetIdentifier}) != "web" {
+			continue
+		}
+		if excl.Excludes(scanner.URLHost(c.assetIdentifier)) {
+			continue
+		}
+		if c.proposedRawHash != "" && c.proposedRawHash != c.currentRawHash {
+			continue
+		}
+		if s.hasRejectDecision(ctx, targetID, c.programID, c.assetIdentifier, c.programAssetID) {
+			continue
+		}
+		if err := s.resolveScopeEventWithSource(ctx, targetID, c.id, "approve", "auto"); err != nil {
+			return err
+		}
+		approvedAny = true
+	}
+	if approvedAny {
+		if err := s.syncTargetKind(ctx, targetID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

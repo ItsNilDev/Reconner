@@ -74,6 +74,7 @@ type Asset struct {
 	ApprovalStatus string    `json:"approval_status"` // approved | pending | suspended
 	InitialImport  int       `json:"initial_import"`  // 1 for initial-scope rows, 0 for later additions
 	MonitorEnabled bool      `json:"monitor_enabled"`
+	Excluded       bool      `json:"excluded,omitempty"`
 	Metadata       string    `json:"metadata"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`

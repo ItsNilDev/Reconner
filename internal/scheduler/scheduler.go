@@ -3587,13 +3587,10 @@ func (s *Scheduler) notifyBountyScopeEvent(ctx context.Context, targetID, progra
 		return
 	}
 	// A breadth (watch-only) project never runs the favorite auto-scan: its
-	// watch round is the scan. The program scope change only brings the next
-	// watch round forward, so the new asset is picked up quickly.
+	// watch round is the scan. Wake the scheduler without altering stagger or
+	// pause state.
 	if watchOnly == 1 {
-		_, _ = s.db.Exec(`UPDATE targets SET watch_next_run=CURRENT_TIMESTAMP
-			WHERE id=? AND watch_only=1 AND COALESCE(watch_paused,0)=0`, targetID)
 		s.NudgeWatch()
-		s.logger.Info("Bounty scope change brought the next watch round forward", "target", targetID, "asset", identifier)
 		return
 	}
 	if err := s.bountyCatalog.ResolveScopeEvent(ctx, targetID, eventID, "approve"); err != nil {

@@ -139,6 +139,19 @@ func TestTelegramOutboxFansOutAndHonorsPerChatPreferences(t *testing.T) {
 	if first.Role != "viewer" {
 		t.Fatalf("chat role changed unexpectedly: %+v", first)
 	}
+	state, err := bot.State(context.Background())
+	if err != nil {
+		t.Fatalf("State() failed: %v", err)
+	}
+	if len(state.Chats) != 2 {
+		t.Fatalf("State().Chats = %d, want 2", len(state.Chats))
+	}
+	if got := telegramCategoryPreference("scope_landed"); got != "" {
+		t.Fatalf("telegramCategoryPreference(scope_landed) = %q, want empty", got)
+	}
+	if chat, ok := bot.authorizedChat(context.Background(), "1001"); !ok || chat.ID != first.ID {
+		t.Fatalf("authorizedChat(1001) = (%+v, %v), want (%s, true)", chat, ok, first.ID)
+	}
 }
 
 func TestTelegramOutboxDeliversToEveryConfiguredChat(t *testing.T) {

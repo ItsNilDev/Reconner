@@ -60,7 +60,7 @@ func changeCategoryExpr(col string) string {
 		WHEN ` + col + ` LIKE '%header%' THEN 'headers'
 		WHEN ` + col + ` LIKE 'security:%' THEN 'security'
 		WHEN ` + col + ` = 'tech_change' THEN 'tech'
-		WHEN ` + col + ` IN ('new_subdomain','new_host','scope_proposed','scope_landed','scope_modified','scope_removed','scope_rejected','scope_rule_added','scope_rule_removed','scope_re_eligible','out_of_scope') THEN 'assets'
+		WHEN ` + col + ` IN ('new_subdomain','new_host','scope_proposed','scope_added','scope_landed','scope_modified','scope_removed','scope_rejected','scope_rule_added','scope_rule_removed','scope_re_eligible','out_of_scope') THEN 'assets'
 		WHEN ` + col + ` IN ('watch_failed','watch_kind_conflict','monitor_failed','monitor_escalation_started','scan_auto_paused','bounty_scope_change') THEN 'alerts'
 		ELSE 'http' END`
 }
@@ -146,7 +146,7 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 
 	// Event type and decision state are separate facts. A pending addition is
 	// still an addition; its review state travels in scope_status.
-	scopeType := `CASE WHEN se.event_type='added' THEN 'scope_landed'
+	scopeType := `CASE WHEN se.event_type='added' THEN 'scope_added'
 		WHEN se.event_type='modified' THEN 'scope_modified'
 		WHEN se.event_type='removed' THEN 'scope_removed'
 		WHEN se.event_type='rule_added' THEN 'scope_rule_added'

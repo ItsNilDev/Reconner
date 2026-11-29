@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
-
 	"github.com/recon-platform/internal/auth"
 	"github.com/recon-platform/internal/bounty"
 	"github.com/recon-platform/internal/config"
@@ -335,45 +335,54 @@ func TestBountyProgramAndTargetHistoryEndpoints(t *testing.T) {
 
 	router := h.Router()
 
-	// 1. Program history endpoint
-	req := httptest.NewRequest(http.MethodGet, "/api/bounty/programs/p-hist/history", nil)
-	req.AddCookie(&http.Cookie{Name: "recon_session", Value: adminSID})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("program history status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var progEnv struct {
-		Success bool                     `json:"success"`
-		Data    []bounty.ProgramRevision `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &progEnv); err != nil {
-		t.Fatal(err)
-	}
-	if !progEnv.Success || len(progEnv.Data) != 1 || progEnv.Data[0].ID != "rev-1" || len(progEnv.Data[0].Items) != 1 || progEnv.Data[0].Items[0].Identifier != "api.example.test" {
-		t.Fatalf("unexpected program history payload: %+v", progEnv)
+	// 1. Program history endpoint (envelope) + accessible to any authenticated user
+	for _, tc := range []struct {
+		name string
+		sid  string
+	}{
+		{name: "admin", sid: adminSID},
+		{name: "non-linked member", sid: bobSID},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/bounty/programs/p-hist/history", nil)
+		req.AddCookie(&http.Cookie{Name: "recon_session", Value: tc.sid})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s program history status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		var progEnv struct {
+			Success bool                   `json:"success"`
+			Data    bounty.HistoryEnvelope `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &progEnv); err != nil {
+			t.Fatal(err)
+		}
+		if !progEnv.Success || len(progEnv.Data.Revisions) != 1 || progEnv.Data.Revisions[0].ID != "rev-1" ||
+			len(progEnv.Data.Revisions[0].Items) != 1 || progEnv.Data.Revisions[0].Items[0].Identifier != "api.example.test" ||
+			progEnv.Data.Total != 1 || progEnv.Data.HasMore || progEnv.Data.Limit != 50 || progEnv.Data.Offset != 0 ||
+			progEnv.Data.ProgramNames["p-hist"] != "Acme Program" {
+			t.Fatalf("%s unexpected program history payload: %+v", tc.name, progEnv)
+		}
 	}
 
 	// 2. Target bounty history endpoint (linked)
-	req = httptest.NewRequest(http.MethodGet, "/api/targets/t-hist/bounty-history", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/targets/t-hist/bounty-history", nil)
 	req.AddCookie(&http.Cookie{Name: "recon_session", Value: adminSID})
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("target bounty history status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var targetEnv struct {
-		Success bool `json:"success"`
-		Data    struct {
-			Revisions        []bounty.ProgramRevision `json:"revisions"`
-			Events           []bounty.ScopeEvent      `json:"events"`
-			HasLinkedProgram bool                     `json:"has_linked_program"`
-		} `json:"data"`
+		Success bool                   `json:"success"`
+		Data    bounty.HistoryEnvelope `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &targetEnv); err != nil {
 		t.Fatal(err)
 	}
-	if !targetEnv.Success || !targetEnv.Data.HasLinkedProgram || len(targetEnv.Data.Revisions) != 1 || len(targetEnv.Data.Events) != 1 {
+	if !targetEnv.Success || !targetEnv.Data.HasLinkedProgram || len(targetEnv.Data.Revisions) != 1 || len(targetEnv.Data.Events) != 1 ||
+		targetEnv.Data.Total != 1 || targetEnv.Data.HasMore || targetEnv.Data.Limit != 50 || targetEnv.Data.Offset != 0 ||
+		targetEnv.Data.ProgramNames["p-hist"] != "Acme Program" {
 		t.Fatalf("unexpected target bounty history payload: %+v", targetEnv)
 	}
 
@@ -386,17 +395,13 @@ func TestBountyProgramAndTargetHistoryEndpoints(t *testing.T) {
 		t.Fatalf("unlinked target bounty history status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var unlinkedEnv struct {
-		Success bool `json:"success"`
-		Data    struct {
-			Revisions        []bounty.ProgramRevision `json:"revisions"`
-			Events           []bounty.ScopeEvent      `json:"events"`
-			HasLinkedProgram bool                     `json:"has_linked_program"`
-		} `json:"data"`
+		Success bool                   `json:"success"`
+		Data    bounty.HistoryEnvelope `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &unlinkedEnv); err != nil {
 		t.Fatal(err)
 	}
-	if unlinkedEnv.Data.HasLinkedProgram || len(unlinkedEnv.Data.Revisions) != 0 || len(unlinkedEnv.Data.Events) != 0 {
+	if unlinkedEnv.Data.HasLinkedProgram || len(unlinkedEnv.Data.Revisions) != 0 || len(unlinkedEnv.Data.Events) != 0 || unlinkedEnv.Data.Total != 0 {
 		t.Fatalf("unexpected unlinked target payload: %+v", unlinkedEnv)
 	}
 
@@ -410,7 +415,7 @@ func TestBountyProgramAndTargetHistoryEndpoints(t *testing.T) {
 	}
 }
 
-func TestHandleListAssetsExcludesWatchScopeSubdomains(t *testing.T) {
+func TestHandleListAssetsMarksExcludedAssets(t *testing.T) {
 	h, adminID := newIsoHandler(t)
 	h.hub = websocket.NewHub()
 	if _, err := h.db.Exec(`INSERT INTO targets(id,domain,owner_id) VALUES ('la-t','example.test',?)`, adminID); err != nil {
@@ -418,10 +423,17 @@ func TestHandleListAssetsExcludesWatchScopeSubdomains(t *testing.T) {
 	}
 	if _, err := h.db.Exec(`INSERT INTO assets(id,target_id,name,value,asset_type,source)
 		VALUES ('la-root','la-t','root','example.test','domain','manual'),
-		       ('la-ws-sub','la-t','sub','sub.example.test','subdomain','watch:scope'),
-		       ('la-ws-url','la-t','url','https://app.example.test','url','watch:scope')`); err != nil {
+		       ('la-cidr','la-t','cidr','https://192.0.2.10/api','url','manual'),
+		       ('la-port','la-t','port','https://edge.example.test:8443/v1','url','manual'),
+		       ('la-port-ok','la-t','port-ok','https://edge.example.test/v1','url','manual')`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := h.db.Exec(`INSERT INTO target_exclusions(id,target_id,source,program_id,pattern)
+		VALUES ('ex-1','la-t','manual','','192.0.2.0/24'),
+		       ('ex-2','la-t','bounty','p1','edge.example.test:8443')`); err != nil {
+		t.Fatal(err)
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "/api/targets/la-t/assets", nil)
 	req = mux.SetURLVars(req, map[string]string{"id": "la-t"})
 	req = req.WithContext(context.WithValue(req.Context(), ctxUserIDKey, adminID))
@@ -437,11 +449,206 @@ func TestHandleListAssetsExcludesWatchScopeSubdomains(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
-	ids := map[string]bool{}
+	excludedByID := map[string]bool{}
 	for _, a := range env.Data {
-		ids[a.ID] = true
+		excludedByID[a.ID] = a.Excluded
 	}
-	if !ids["la-root"] || !ids["la-ws-url"] || ids["la-ws-sub"] {
-		t.Fatalf("unexpected asset ids %v", ids)
+	if len(excludedByID) != 4 {
+		t.Fatalf("expected 4 assets, got %d (%v)", len(excludedByID), excludedByID)
+	}
+	if excludedByID["la-root"] || !excludedByID["la-cidr"] || !excludedByID["la-port"] || excludedByID["la-port-ok"] {
+		t.Fatalf("unexpected excluded flags: %+v", excludedByID)
+	}
+}
+
+func TestHandleAddTargetExclusionSplitsTokensAndSuspendsMatchingAssets(t *testing.T) {
+	t.Run("splits multi-token input and suspends matching assets while keeping non-matching", func(t *testing.T) {
+		h, adminID := newIsoHandler(t)
+		h.hub = websocket.NewHub()
+		if _, err := h.db.Exec(`INSERT INTO targets(id,domain,kind,owner_id) VALUES ('ex-t1','example.test','mixed',?)`, adminID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.Exec(`INSERT INTO assets(id,target_id,value,kind,asset_type,source,approval_status,monitor_enabled)
+			VALUES ('a-admin','ex-t1','admin.example.test','web','domain','manual','approved',1),
+			       ('a-stage','ex-t1','https://app.staging.example.test/login','web','url','manual','approved',1),
+			       ('a-cidr','ex-t1','192.0.2.10','network','ip','manual','approved',1),
+			       ('a-port','ex-t1','https://edge.example.test:8443/api','web','url','manual','approved',1),
+			       ('a-port-ok','ex-t1','https://edge.example.test/api','web','url','manual','approved',1),
+			       ('a-keep','ex-t1','keep.example.test','web','domain','manual','approved',1)`); err != nil {
+			t.Fatal(err)
+		}
+
+		body, _ := json.Marshal(map[string]string{
+			"pattern": "admin.example.test, *.staging.example.test\n192.0.2.0/24; edge.example.test:8443",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/targets/ex-t1/exclude-scope", bytes.NewReader(body))
+		req = mux.SetURLVars(req, map[string]string{"id": "ex-t1"})
+		req = req.WithContext(context.WithValue(req.Context(), ctxUserIDKey, adminID))
+		rec := httptest.NewRecorder()
+		h.handleAddTargetExclusion(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		var ruleCount int
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM target_exclusions WHERE target_id='ex-t1' AND source='manual'`).Scan(&ruleCount); err != nil {
+			t.Fatal(err)
+		}
+		if ruleCount != 4 {
+			t.Fatalf("target_exclusions count=%d, want 4", ruleCount)
+		}
+
+		for _, id := range []string{"a-admin", "a-stage", "a-cidr", "a-port"} {
+			var status string
+			var monitor int
+			if err := h.db.QueryRow(`SELECT approval_status, monitor_enabled FROM assets WHERE id=?`, id).Scan(&status, &monitor); err != nil {
+				t.Fatal(err)
+			}
+			if status != "suspended" || monitor != 0 {
+				t.Fatalf("asset %s: status=%q monitor=%d, want suspended/0", id, status, monitor)
+			}
+		}
+		for _, id := range []string{"a-port-ok", "a-keep"} {
+			var status string
+			var monitor int
+			if err := h.db.QueryRow(`SELECT approval_status, monitor_enabled FROM assets WHERE id=?`, id).Scan(&status, &monitor); err != nil {
+				t.Fatal(err)
+			}
+			if status != "approved" || monitor != 1 {
+				t.Fatalf("asset %s: status=%q monitor=%d, want approved/1", id, status, monitor)
+			}
+		}
+		var kind string
+		if err := h.db.QueryRow(`SELECT kind FROM targets WHERE id='ex-t1'`).Scan(&kind); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "web" {
+			t.Fatalf("target kind after suspending network asset = %q, want web", kind)
+		}
+	})
+
+	t.Run("allows compliance suspension down to zero approved assets and rejects empty pattern", func(t *testing.T) {
+		h, adminID := newIsoHandler(t)
+		h.hub = websocket.NewHub()
+		if _, err := h.db.Exec(`INSERT INTO targets(id,domain,kind,owner_id) VALUES ('ex-t2','only.example.test','web',?)`, adminID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.Exec(`INSERT INTO assets(id,target_id,value,kind,asset_type,source,approval_status,monitor_enabled)
+			VALUES ('a-only','ex-t2','only.example.test','web','domain','manual','approved',1)`); err != nil {
+			t.Fatal(err)
+		}
+
+		emptyReq := httptest.NewRequest(http.MethodPost, "/api/targets/ex-t2/exclude-scope", strings.NewReader(`{"pattern":" , \n\t; "}`))
+		emptyReq = mux.SetURLVars(emptyReq, map[string]string{"id": "ex-t2"})
+		emptyReq = emptyReq.WithContext(context.WithValue(emptyReq.Context(), ctxUserIDKey, adminID))
+		emptyRec := httptest.NewRecorder()
+		h.handleAddTargetExclusion(emptyRec, emptyReq)
+		if emptyRec.Code != http.StatusBadRequest {
+			t.Fatalf("empty pattern status=%d, want 400", emptyRec.Code)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/targets/ex-t2/exclude-scope", strings.NewReader(`{"pattern":"only.example.test"}`))
+		req = mux.SetURLVars(req, map[string]string{"id": "ex-t2"})
+		req = req.WithContext(context.WithValue(req.Context(), ctxUserIDKey, adminID))
+		rec := httptest.NewRecorder()
+		h.handleAddTargetExclusion(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		var approved int
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM assets WHERE target_id='ex-t2' AND approval_status='approved'`).Scan(&approved); err != nil {
+			t.Fatal(err)
+		}
+		if approved != 0 {
+			t.Fatalf("approved assets=%d, want 0", approved)
+		}
+	})
+}
+
+func TestHandleScanAssetRejectsExcludedAssets(t *testing.T) {
+	h, adminID := newIsoHandler(t)
+	h.hub = websocket.NewHub()
+	if _, err := h.db.Exec(`INSERT INTO targets(id,domain,owner_id) VALUES ('sc-t','example.test',?)`, adminID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(`INSERT INTO assets(id,target_id,value,kind,asset_type,source,approval_status)
+		VALUES ('sc-cidr','sc-t','https://192.0.2.5/api','web','url','manual','approved'),
+		       ('sc-port','sc-t','https://edge.example.test:8443/v1','web','url','manual','approved'),
+		       ('sc-host','sc-t','blocked.example.test','web','domain','manual','approved')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(`INSERT INTO target_exclusions(id,target_id,source,program_id,pattern)
+		VALUES ('sx-1','sc-t','manual','','192.0.2.0/24'),
+		       ('sx-2','sc-t','manual','','edge.example.test:8443'),
+		       ('sx-3','sc-t','bounty','p1','blocked.example.test')`); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, aid := range []string{"sc-cidr", "sc-port", "sc-host"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/targets/sc-t/assets/"+aid+"/scan", strings.NewReader(`{"modules":["http_probe"]}`))
+		req = mux.SetURLVars(req, map[string]string{"id": "sc-t", "aid": aid})
+		req = req.WithContext(context.WithValue(req.Context(), ctxUserIDKey, adminID))
+		rec := httptest.NewRecorder()
+		h.handleScanAsset(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("scan excluded asset %s: status=%d body=%s, want 409", aid, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "asset is excluded by an out-of-scope rule") {
+			t.Fatalf("scan excluded asset %s: unexpected body=%s", aid, rec.Body.String())
+		}
+	}
+}
+
+func TestSeedAssetsFromScopeSetsInitialImport(t *testing.T) {
+	h, adminID := newIsoHandler(t)
+	if _, err := h.db.Exec(`INSERT INTO targets(id,domain,owner_id) VALUES ('seed-t','example.test',?)`, adminID); err != nil {
+		t.Fatal(err)
+	}
+	h.seedAssetsFromScope("seed-t", "one.example.test, https://two.example.test/app")
+
+	rows, err := h.db.Query(`SELECT value, initial_import FROM assets WHERE target_id='seed-t' ORDER BY value`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var val string
+		var initImport int
+		if err := rows.Scan(&val, &initImport); err != nil {
+			t.Fatal(err)
+		}
+		count++
+		if initImport != 1 {
+			t.Fatalf("seeded asset %q has initial_import=%d, want 1", val, initImport)
+		}
+	}
+	if count != 2 {
+		t.Fatalf("seeded %d assets, want 2", count)
+	}
+}
+
+func TestSyncTargetKindSkipsReferenceAssetTypes(t *testing.T) {
+	h, adminID := newIsoHandler(t)
+	if _, err := h.db.Exec(`INSERT INTO targets(id,domain,kind,owner_id) VALUES ('kind-t','192.0.2.10','network',?)`, adminID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(`INSERT INTO assets(id,target_id,value,kind,asset_type,source,approval_status)
+		VALUES ('k-ip','kind-t','192.0.2.10','network','ip','manual','approved'),
+		       ('k-app','kind-t','https://apps.apple.com/us/app/id123456','web','app_store','bounty:test','approved'),
+		       ('k-src','kind-t','https://github.com/acme/repo','web','source_code','bounty:test','approved'),
+		       ('k-ai','kind-t','https://huggingface.co/acme/model','web','ai_model','bounty:test','approved')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncTargetKind(context.Background(), h.db, "kind-t"); err != nil {
+		t.Fatal(err)
+	}
+	var kind string
+	if err := h.db.QueryRow(`SELECT kind FROM targets WHERE id='kind-t'`).Scan(&kind); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "network" {
+		t.Fatalf("syncTargetKind flipped network+reference target to %q, want network", kind)
 	}
 }

@@ -139,6 +139,17 @@ type ProgramRevision struct {
 	RecordedAt     time.Time             `json:"recorded_at"`
 }
 
+type HistoryEnvelope struct {
+	Revisions        []ProgramRevision `json:"revisions"`
+	Events           []ScopeEvent      `json:"events"`
+	ProgramNames     map[string]string `json:"program_names"`
+	HasLinkedProgram bool              `json:"has_linked_program"`
+	Total            int               `json:"total"`
+	HasMore          bool              `json:"has_more"`
+	Limit            int               `json:"limit"`
+	Offset           int               `json:"offset"`
+}
+
 // ScopeEventNotify is called after a NEW (not deduplicated) scope event is
 // recorded -- the hook a caller (the scheduler, which alone has websocket/
 // Telegram access; this package intentionally does not import either to

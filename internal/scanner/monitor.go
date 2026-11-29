@@ -601,7 +601,6 @@ func (s *MonitorScanner) monitorProjectAssets(ctx context.Context, targetID, tar
 	rows, err := s.db.QueryContext(ctx, `SELECT id,value,COALESCE(asset_type,'domain'),CASE WHEN metadata IS NULL OR metadata = '' THEN '{}' ELSE metadata END
 		FROM assets WHERE target_id=? AND COALESCE(approval_status,'approved')='approved' AND COALESCE(monitor_enabled,1)=1
 		  AND COALESCE(kind,'web')='web'
-		  AND NOT (COALESCE(source,'')='watch:scope' AND COALESCE(asset_type,'')='subdomain')
 		  AND COALESCE(json_extract(CASE WHEN metadata IS NULL OR metadata = '' THEN '{}' ELSE metadata END,'$.out_of_scope'),0) <> 1`, targetID)
 	if err != nil {
 		return 0, err

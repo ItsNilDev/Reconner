@@ -250,4 +250,39 @@ describe('global Changes page', () => {
     render(<MemoryRouter><Changes /></MemoryRouter>)
     expect(await screen.findByText('No changes recorded yet.')).toBeInTheDocument()
   })
+
+  it('renders scope_added and legacy scope_landed entries in the Scope tab', async () => {
+    const user = userEvent.setup()
+    const scopeRows: ChangeEntry[] = [
+      {
+        id: 's-added', source: 'bounty', target_id: 't2', target_name: 'beta.test',
+        task_id: '', url: 'new.beta.test', change_type: 'scope_added',
+        category: 'assets', severity: 'info', seen: false,
+        old_value: '{}',
+        new_value: JSON.stringify({ identifier: 'new.beta.test', in_scope: true }),
+        program_id: 'Example Program',
+        scope_status: 'pending',
+        detected_at: '2026-01-03 10:00:00',
+      },
+      {
+        id: 's-landed', source: 'notification', target_id: 't1', target_name: 'alpha.test',
+        task_id: '', url: 'legacy.alpha.test', change_type: 'scope_landed',
+        category: 'assets', severity: 'info', seen: false,
+        old_value: '{}',
+        new_value: JSON.stringify({ identifier: 'legacy.alpha.test', in_scope: true }),
+        program_id: 'Example Program',
+        scope_status: 'approved',
+        detected_at: '2026-01-02 10:00:00',
+      },
+    ]
+    mockApi({ changes: scopeRows, rounds: [] })
+    render(<MemoryRouter><Changes /></MemoryRouter>)
+
+    expect(await screen.findByText('new.beta.test · Example Program · Added to program scope.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'All history' }))
+    expect(await screen.findByText('legacy.alpha.test · Example Program · Host landed.')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Scope' }))
+    expect(await screen.findByText('new.beta.test · Example Program · Added to program scope.')).toBeInTheDocument()
+  })
 })

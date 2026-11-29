@@ -845,6 +845,11 @@ func (h *Handler) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "failed to update target")
 		return
 	}
+	if req.WatchOnly != nil && *req.WatchOnly && h.bounty != nil {
+		if err := h.bounty.ReconcileBreadthPendingEvents(r.Context(), id); err != nil && h.logger != nil {
+			h.logger.Warn("failed to reconcile pending scope events on breadth flip", "target_id", id, "error", err)
+		}
+	}
 	if (req.WatchOnly != nil && *req.WatchOnly) || (req.WatchPaused != nil && !*req.WatchPaused) {
 		h.sched.NudgeWatch()
 	}

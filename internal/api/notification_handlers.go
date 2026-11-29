@@ -29,8 +29,9 @@ type notification struct {
 // type — otherwise a bucket would silently return zero rows.
 var notificationBuckets = map[string][]string{
 	// The breadth tier: specific changes only. New rounds no longer write
-	// scan_watch rows; the value stays here so older bell history stays visible.
-	"watch": {"scan_watch", "scope_landed", "watch_failed", "watch_kind_conflict", "new_host", "new_subdomain", "status_change"},
+	// scan_watch or scope_landed rows; those values stay here so older bell
+	// history stays visible.
+	"watch": {"scan_watch", "scope_added", "scope_landed", "watch_failed", "watch_kind_conflict", "new_host", "new_subdomain", "status_change"},
 	// The deep tier: full scans, discovery, monitoring changes and program
 	// scope updates.
 	"deep": {

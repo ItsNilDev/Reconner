@@ -133,12 +133,15 @@ func syncTargetKind(ctx context.Context, exec queryRower, targetID string) error
 		if err := rows.Scan(&kind, &assetType, &value); err != nil {
 			return err
 		}
-		count++
 		switch strings.ToLower(strings.TrimSpace(assetType)) {
+		case "app_store", "source_code", "other", "reference", "android", "ios", "hardware", "ai_model":
+			continue
 		case "cidr", "ip", "network", "ip_address", "range":
+			count++
 			hasNetwork = true
 			continue
 		}
+		count++
 		switch strings.ToLower(strings.TrimSpace(kind)) {
 		case "network":
 			hasNetwork = true
@@ -193,11 +196,16 @@ func parseAssetTime(raw string) time.Time {
 
 func (h *Handler) handleListAssets(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
+	excl, err := scanner.LoadExclusionsE(r.Context(), h.db, id)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to load exclusions")
+		return
+	}
 	rows, err := h.db.QueryContext(r.Context(),
 		`SELECT id, target_id, COALESCE(name,''), value, COALESCE(kind,'web'), COALESCE(asset_type,'domain'),
 		 COALESCE(source,'manual'), COALESCE(source_id,''), COALESCE(approval_status,'approved'),
 		 COALESCE(initial_import,1), COALESCE(monitor_enabled,1), COALESCE(metadata,'{}'), created_at, COALESCE(updated_at,created_at)
-		 FROM assets WHERE target_id = ? AND NOT (COALESCE(source,'')='watch:scope' AND COALESCE(asset_type,'')='subdomain') ORDER BY created_at ASC`, id)
+		 FROM assets WHERE target_id = ? ORDER BY created_at ASC`, id)
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, "query failed")
 		return
@@ -216,6 +224,7 @@ func (h *Handler) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		a.CreatedAt = parseAssetTime(createdRaw)
 		a.UpdatedAt = parseAssetTime(updatedRaw)
 		a.MonitorEnabled = monitor == 1
+		a.Excluded = !excl.Empty() && excl.Excludes(scanner.URLHost(a.Value))
 		out = append(out, a)
 	}
 	if err := rows.Err(); err != nil {
@@ -485,24 +494,23 @@ func (h *Handler) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
 	h.writeSuccess(w, map[string]string{"message": "deleted"})
 }
 
-func splitExclusionPatterns(raw string) []string {
-	out := []string{}
-	for _, part := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
-		if v := strings.TrimSpace(part); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
 // mutateTargetExclusion applies one add/remove inside a transaction so two
 // operators editing different rules cannot overwrite each other's list.
 func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, pattern string, add bool) {
 	id := mux.Vars(r)["id"]
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" || strings.ContainsAny(pattern, "\r\n") {
-		h.writeError(w, http.StatusBadRequest, "a single non-empty pattern is required")
-		return
+	var tokens []string
+	if add {
+		tokens = scanner.ParseManualExclusionPatterns(pattern)
+		if len(tokens) == 0 {
+			h.writeError(w, http.StatusBadRequest, "a non-empty pattern is required")
+			return
+		}
+	} else {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" || strings.ContainsAny(pattern, "\r\n") {
+			h.writeError(w, http.StatusBadRequest, "a single non-empty pattern is required")
+			return
+		}
 	}
 	tx, err := h.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -525,6 +533,7 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var list []string
+	existing := map[string]bool{}
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
@@ -533,6 +542,7 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		list = append(list, p)
+		existing[strings.ToLower(p)] = true
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -540,27 +550,109 @@ func (h *Handler) mutateTargetExclusion(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	rows.Close()
-	idx := -1
-	for i, p := range list {
-		if strings.EqualFold(p, pattern) {
-			idx = i
-			break
+
+	changed := false
+	if add {
+		for _, tok := range tokens {
+			key := strings.ToLower(tok)
+			if existing[key] {
+				continue
+			}
+			existing[key] = true
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO target_exclusions (id, target_id, source, program_id, pattern) VALUES (?, ?, 'manual', '', ?)
+				 ON CONFLICT(target_id, source, program_id, pattern) DO NOTHING`,
+				uuid.NewString(), id, tok); err != nil {
+				h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
+				return
+			}
+			list = append(list, tok)
+			changed = true
+		}
+	} else {
+		kept := make([]string, 0, len(list))
+		for _, p := range list {
+			if strings.EqualFold(p, pattern) {
+				changed = true
+				continue
+			}
+			kept = append(kept, p)
+		}
+		list = kept
+		if changed {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM target_exclusions WHERE target_id=? AND source='manual' AND LOWER(pattern)=LOWER(?)`, id, pattern); err != nil {
+				h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
+				return
+			}
 		}
 	}
-	changed := false
-	if add && idx < 0 {
-		list = append(list, pattern)
-		changed = true
-	} else if !add && idx >= 0 {
-		list = append(list[:idx], list[idx+1:]...)
-		changed = true
-	}
-	if changed {
-		if err := scanner.ReplaceManualExclusionsTx(r.Context(), tx, id, strings.Join(list, "\n")); err != nil {
-			h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
+
+	if add && changed {
+		allRows, err := tx.QueryContext(r.Context(), `SELECT pattern FROM target_exclusions WHERE target_id=?`, id)
+		if err != nil {
+			h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
 			return
 		}
+		var allPatterns []string
+		for allRows.Next() {
+			var p string
+			if err := allRows.Scan(&p); err != nil {
+				allRows.Close()
+				h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+				return
+			}
+			allPatterns = append(allPatterns, p)
+		}
+		if err := allRows.Err(); err != nil {
+			allRows.Close()
+			h.writeError(w, http.StatusInternalServerError, "failed to load out-of-scope rules")
+			return
+		}
+		allRows.Close()
+
+		excl := scanner.CompileExclusions(allPatterns)
+		if !excl.Empty() {
+			assetRows, err := tx.QueryContext(r.Context(), `SELECT id, COALESCE(value,'') FROM assets WHERE target_id=? AND COALESCE(approval_status,'approved') != 'suspended'`, id)
+			if err != nil {
+				h.writeError(w, http.StatusInternalServerError, "failed to inspect project assets")
+				return
+			}
+			var suspendIDs []string
+			for assetRows.Next() {
+				var aid, val string
+				if err := assetRows.Scan(&aid, &val); err != nil {
+					assetRows.Close()
+					h.writeError(w, http.StatusInternalServerError, "failed to inspect project assets")
+					return
+				}
+				if excl.Excludes(scanner.URLHost(val)) {
+					suspendIDs = append(suspendIDs, aid)
+				}
+			}
+			if err := assetRows.Err(); err != nil {
+				assetRows.Close()
+				h.writeError(w, http.StatusInternalServerError, "failed to inspect project assets")
+				return
+			}
+			assetRows.Close()
+
+			for _, aid := range suspendIDs {
+				if _, err := tx.ExecContext(r.Context(),
+					`UPDATE assets SET approval_status='suspended', monitor_enabled=0, updated_at=CURRENT_TIMESTAMP WHERE id=? AND target_id=?`,
+					aid, id); err != nil {
+					h.writeError(w, http.StatusInternalServerError, "failed to suspend excluded assets")
+					return
+				}
+			}
+			if len(suspendIDs) > 0 {
+				if err := syncTargetKind(r.Context(), tx, id); err != nil {
+					h.writeError(w, http.StatusInternalServerError, "failed to update target kind")
+					return
+				}
+			}
+		}
 	}
+
 	if err := tx.Commit(); err != nil {
 		h.writeError(w, http.StatusInternalServerError, "failed to save out-of-scope rules")
 		return
@@ -621,6 +713,15 @@ func (h *Handler) handleScanAsset(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusBadRequest, "this asset type is catalog/reference metadata and has no compatible scan pipeline")
 		return
 	}
+	excl, err := scanner.LoadExclusionsE(r.Context(), h.db, id)
+	if err != nil {
+		h.writeError(w, http.StatusInternalServerError, "failed to load exclusions")
+		return
+	}
+	if excl.Excludes(scanner.URLHost(value)) {
+		h.writeError(w, http.StatusConflict, "asset is excluded by an out-of-scope rule")
+		return
+	}
 	task, err := h.sched.CreateScopedTask(id, req.Modules, req.Priority, value)
 	if err != nil {
 		if errors.Is(err, scheduler.ErrInvalidModuleSelection) {
@@ -647,7 +748,7 @@ func (h *Handler) seedAssetsFromScope(targetID, scope string) {
 		seen[tok] = true
 		kind, _, _ := detectAssetKind(tok)
 		assetType := normalizeManualAssetType("", tok, kind)
-		_, _ = h.db.Exec(`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, initial_import, monitor_enabled, updated_at) VALUES (?, ?, '', ?, ?, ?, 'manual', 'approved', 0, 1, CURRENT_TIMESTAMP)
+		_, _ = h.db.Exec(`INSERT INTO assets (id, target_id, name, value, kind, asset_type, source, approval_status, initial_import, monitor_enabled, updated_at) VALUES (?, ?, '', ?, ?, ?, 'manual', 'approved', 1, 1, CURRENT_TIMESTAMP)
 			ON CONFLICT(target_id, value) DO NOTHING`, uuid.New().String(), targetID, tok, kind, assetType)
 	}
 }
