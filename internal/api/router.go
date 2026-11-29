@@ -135,6 +135,14 @@ func (h *Handler) Router() http.Handler {
 	api.HandleFunc("/targets/{id}", h.requireAuth(h.handleDeleteTarget)).Methods("DELETE")
 	api.HandleFunc("/targets/bulk-delete", h.requireAuth(h.handleBulkDeleteTarget)).Methods("POST")
 	api.HandleFunc("/targets/bulk/coverage", h.requireAuth(h.handleBulkCoverage)).Methods("POST")
+	// gorilla/mux is first-match: register the static bulk route BEFORE the
+	// parameterized single-target route, or "bulk" is parsed as {id}.
+	api.HandleFunc("/targets/bulk/reset", h.requireAuth(h.handleBulkResetTargets)).Methods("POST")
+	// Contract: /targets/{id}/reset inherits targetScopeMiddleware from the
+	// api subrouter's api.Use(...) above, which enforces per-user isolation on
+	// the {id} path variable. Do NOT apply targetScopeMiddleware to this route
+	// explicitly: middleware is not idempotent and would be run twice.
+	api.HandleFunc("/targets/{id}/reset", h.requireAuth(h.handleResetTarget)).Methods("POST")
 	api.HandleFunc("/targets/import", h.requireAuth(h.handleImportTargets)).Methods("POST")
 	api.HandleFunc("/targets/{id}/export", h.requireAuth(h.handleExportTarget)).Methods("GET")
 	api.HandleFunc("/targets/{id}/artifacts.zip", h.requireAuth(h.handleTargetArtifacts)).Methods("GET")

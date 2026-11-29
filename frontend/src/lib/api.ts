@@ -4,6 +4,7 @@ import type {
   NucleiFinding, VulnFinding, Task, TaskLog, TaskPhase, DashboardStats, AttackPath,
   NetworkService, IngramCamera, Asset, FileBodyResponse, ChangeEntry, WatchRound,
   BountyProgram, BountySyncState, BountyScopeEvent, ProgramHistoryResponse, TargetBountyHistory,
+  BulkResetTargetsResponse,
 } from '../types'
 
 const BASE = '/api'
@@ -108,6 +109,15 @@ export const targets = {
   delete: (id: string) => req<void>(`/targets/${id}`, { method: 'DELETE' }),
   bulkDelete: (ids: string[]) =>
     req<{ deleted: number; failed: number; requested: number }>('/targets/bulk-delete', { method: 'POST', body: JSON.stringify({ ids }) }),
+  // Reset wipes discovered state and re-imports the initial scope from the
+  // linked program(s). Forced upstream refresh is an admin capability; the
+  // backend silently ignores the flag for non-admins.
+  reset: (id: string, refreshProgramCache = false) =>
+    req<{ id: string; assets: number; refreshed_programs: number }>(
+      `/targets/${id}/reset`, { method: 'POST', body: JSON.stringify({ refresh_program_cache: refreshProgramCache }) }),
+  bulkReset: (ids: string[], refreshProgramCache = false) =>
+    req<BulkResetTargetsResponse>(
+      '/targets/bulk/reset', { method: 'POST', body: JSON.stringify({ ids, refresh_program_cache: refreshProgramCache }) }),
   updateMonitor: (id: string, enabled: boolean, hours: number) =>
     req<void>(`/targets/${id}/monitor`, { method: 'PATCH', body: JSON.stringify({ monitor_enabled: enabled, monitor_interval_hours: hours }) }),
   // Coverage: switch a project between the deep pipeline and the breadth

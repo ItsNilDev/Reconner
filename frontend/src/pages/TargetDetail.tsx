@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { targets as targetsApi, findings as findingsApi, tasks as tasksApi, bounty as bountyApi } from '../lib/api'
 import { useUIStore } from '../store/ui'
+import { useAuthStore } from '../store/auth'
 import { Badge, Button, Spinner, Empty, CopyButton, ErrorBoundary, SkeletonRows, Modal } from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ScanModal } from '../components/targets/ScanModal'
@@ -9,6 +10,7 @@ import { EvidenceViewer } from '../components/targets/EvidenceViewer'
 import { LiveResults } from '../components/targets/LiveResults'
 import { ProgramHistory } from '../components/bounty/ProgramHistory'
 import { ws } from '../lib/websocket'
+import { notifyNotificationsChanged } from '../lib/notifications'
 import { timeAgo, timeUntil, statusCodeColor, truncate, cn } from '../lib/utils'
 import ChangeLog from '../components/changes/ChangeLog'
 import type {
@@ -534,6 +536,7 @@ export default function TargetDetail() {
     return e.length < 200 ? e : ''
   }, [searchParams])
   const { addToast } = useUIStore()
+  const { user } = useAuthStore()
   const [target, setTarget] = useState<Target | null>(null)
   const [tab, setTab] = useState(initialTab)
   const [fpView, setFpView] = useState(false)
@@ -589,9 +592,14 @@ export default function TargetDetail() {
   const [coverageDialogOpen, setCoverageDialogOpen] = useState(false)
   const [coverageChoice, setCoverageChoice] = useState<'deep' | 'breadth'>('breadth')
   const [coverageBusy, setCoverageBusy] = useState(false)
+  const [resetOpen, setResetOpen] = useState(false)
+  const [resetBusy, setResetBusy] = useState(false)
+  const [resetRefresh, setResetRefresh] = useState(false)
+  const [resetError, setResetError] = useState('')
   const [paths, setPaths] = useState<AttackPath[]>([])
   const [lastFailedTask, setLastFailedTask] = useState<Task | null>(null)
   const [resuming, setResuming] = useState(false)
+  const resetReasonId = useId()
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const findingRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -784,12 +792,15 @@ export default function TargetDetail() {
     if (!id) return
     setEventBusy(event.id)
     try {
-      await bountyApi.resolveEvent(id, event.id, decision)
+      const reqId = id
+      await bountyApi.resolveEvent(reqId, event.id, decision)
       const nextStatus = decision === 'approve' ? 'approved' : 'rejected'
       setScopeEvents(prev => prev.map(e => e.id === event.id ? { ...e, status: nextStatus, resolved_at: new Date().toISOString() } : e))
       loadAssets()
       loadBountyHistory()
-      targetsApi.get(id).then(setTarget).catch(() => {})
+      targetsApi.get(reqId).then(t => {
+        if (reqId === activeIdRef.current) setTarget(t)
+      }).catch(() => {})
       addToast('success', decision === 'approve' ? 'Scope change approved' : 'Scope change dismissed')
     } catch (e) { addToast('error', e instanceof Error ? e.message : 'Could not resolve scope change') }
     finally { setEventBusy(null) }
@@ -873,7 +884,11 @@ export default function TargetDetail() {
         clearTimeout(refreshTimerRef.current ?? undefined)
         refreshTimerRef.current = setTimeout(() => {
           refreshFromWS('progress')
-          targetsApi.get(id!).then(t => { setTarget(t); setIsScanning(t.scan_status === 'running') }).catch(() => {})
+          targetsApi.get(id!).then(t => {
+              if (id !== activeIdRef.current) return
+              setTarget(t)
+              setIsScanning(t.scan_status === 'running' || !!t.has_active_task)
+            }).catch(() => {})
         }, 3000)
       }
     })
@@ -1424,6 +1439,50 @@ export default function TargetDetail() {
     } catch (e: any) { addToast('error', e?.message || 'Could not cancel') }
   }
 
+  // A queued watch/deep task may exist even when scan_status still reads idle.
+  // Older responses omit has_active_task, so scan_status stays the fallback.
+  const resetBlocked = target?.scan_status === 'running' || target?.scan_status === 'paused' || !!target?.has_active_task
+  const openReset = () => {
+    setResetError('')
+    setResetRefresh(user?.role === 'admin')
+    setResetOpen(true)
+  }
+  const confirmReset = async () => {
+    if (!id || resetBlocked) return
+    setResetBusy(true)
+    setResetError('')
+    try {
+      await targetsApi.reset(id, user?.role === 'admin' && resetRefresh)
+    } catch (e) {
+      setResetError(e instanceof Error ? e.message : 'Could not reset this project')
+      setResetBusy(false)
+      return
+    }
+    setResetOpen(false)
+    addToast('success', 'Project reset — initial scope re-imported')
+    // The reset deletes this project's notifications; refresh the bell badge.
+    notifyNotificationsChanged()
+    // Every surface touched by the reset is reloaded in place, including the
+    // active tab's rows and pagination. Guard each reload with the same
+    // sequence/id pattern the initial load uses: navigating away mid-reset
+    // must not let this target's late response overwrite the new view.
+    const reqId = id
+    const seq = ++targetLoadSeqRef.current
+    void targetsApi.get(reqId).then(t => {
+      if (seq !== targetLoadSeqRef.current || reqId !== activeIdRef.current) return
+      setTarget(t)
+      setIsScanning(t.scan_status === 'running' || !!t.has_active_task)
+    }).catch(() => {})
+    loadAssets()
+    loadBountyHistory()
+    void targetsApi.graph(reqId).then(g => {
+      if (seq !== targetLoadSeqRef.current || reqId !== activeIdRef.current) return
+      setPaths(g.attack_paths || [])
+    }).catch(() => {})
+    void loadTab(tab)
+    setResetBusy(false)
+  }
+
   const saveMonitor = async (enabled: boolean, hours: number) => {
     if (!id) return
     setMonitorSaving(true)
@@ -1607,6 +1666,18 @@ export default function TargetDetail() {
 
             <div className="flex flex-wrap items-center gap-2 xl:justify-end">
               <ReportMenu targetId={id!} />
+              {/* Native disabled buttons cannot be focused, so the wrapper is
+                  focusable and points readers at the same explanation. */}
+              <span
+                title={resetBlocked ? 'Stop or cancel the active scan before resetting' : 'Reset this project to a freshly imported state'}
+                tabIndex={resetBlocked ? 0 : undefined}
+                aria-describedby={resetBlocked ? resetReasonId : undefined}
+              >
+                <button type="button" onClick={openReset} disabled={resetBlocked} aria-disabled={resetBlocked}
+                  aria-describedby={resetBlocked ? resetReasonId : undefined}
+                  className="btn-secondary text-sm disabled:opacity-50">Reset</button>
+                {resetBlocked && <span id={resetReasonId} className="sr-only">Reset is unavailable — stop or cancel the active scan before resetting.</span>}
+              </span>
               {target.scan_status === 'running' && <button onClick={pauseScan} className="btn-secondary text-sm">Pause</button>}
               {target.scan_status === 'running' && (
                 <button onClick={skipPhase} className="btn-secondary text-sm text-severity-medium" title="Force-stop the current phase and continue with the next one">Skip phase</button>
@@ -2801,6 +2872,48 @@ export default function TargetDetail() {
           <div className="flex justify-end gap-2 pt-2 border-t border-border">
             <Button variant="ghost" disabled={coverageBusy} onClick={() => setCoverageDialogOpen(false)}>Cancel</Button>
             <Button variant="primary" loading={coverageBusy} onClick={() => applyCoverage(coverageChoice === 'breadth')}>Apply</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Reset project: the same two-stage confirmation/results language as
+          bulk reset, scoped to this one target. */}
+      <Modal open={resetOpen} onClose={() => { if (!resetBusy) setResetOpen(false) }} title="Reset Project" width="lg">
+        <div className="space-y-4">
+          <p className="text-sm text-text-secondary">
+            Clear program cache, delete scan &amp; change history, drop manual out-of-scope rules, and re-import initial scope for <span className="font-semibold text-text-primary">{target?.name || target?.domain}</span>.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+            <div className="rounded-lg border border-border bg-surface-alt/40 p-3 space-y-1">
+              <p className="font-semibold text-severity-medium">Cleared</p>
+              <p className="text-text-secondary">Program cache, all discovered recon/findings, screenshots, tasks &amp; logs, watch/monitor/change history, notifications, manual out-of-scope rules, program history &amp; reject memory, and derived login-verification status. Pending scans are cancelled and removed.</p>
+            </div>
+            <div className="rounded-lg border border-border bg-surface-alt/40 p-3 space-y-1">
+              <p className="font-semibold text-severity-low">Re-populated / kept</p>
+              <p className="text-text-secondary">A fresh initial-import asset baseline plus the linked program&apos;s deny rules. Notes and settings stay; stored login profiles are kept but their derived status is cleared. Previously rejected upstream additions reappear as new events.</p>
+            </div>
+          </div>
+          {resetBlocked && (
+            <div className="rounded-lg border border-severity-medium/30 bg-severity-medium/5 p-3 text-[11px] text-severity-medium">
+              A scan, watch round or other task is currently active or queued. Stop or cancel it before resetting.
+            </div>
+          )}
+          <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">
+            The first automatic scan/watch round after reset stays silent — no in-app or Telegram notifications — then normal behavior resumes. A manually started scan first ends the quiet period.
+          </div>
+          {user?.role === 'admin' && (
+            <label className="flex items-start gap-2 cursor-pointer text-xs text-text-secondary">
+              <input type="checkbox" aria-label="Refresh upstream bounty program cache before re-populating"
+                checked={resetRefresh} onChange={e => setResetRefresh(e.target.checked)} className="mt-0.5 accent-accent" />
+              <span>Refresh upstream bounty program cache before re-populating
+                <span className="mt-0.5 block text-[11px] text-text-muted">A forced global refresh can change the shared catalog and other projects; those side effects are not rolled back if this reset fails.</span>
+              </span>
+            </label>
+          )}
+          {resetError && <p role="alert" className="text-xs text-severity-critical">{resetError}</p>}
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button variant="ghost" disabled={resetBusy} onClick={() => setResetOpen(false)}>Cancel</Button>
+            <Button variant="danger" loading={resetBusy} disabled={resetBlocked} onClick={confirmReset}>Reset project</Button>
           </div>
         </div>
       </Modal>

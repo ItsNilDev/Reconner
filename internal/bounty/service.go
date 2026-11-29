@@ -30,7 +30,10 @@ const (
 	defaultSyncInterval = 6 * time.Hour
 	detailRefreshAge    = 24 * time.Hour
 	linkedRefreshAge    = 6 * time.Hour
-	userAgent           = "Reconner/1.3 (+https://github.com/rootdr-backup/Reconner)"
+	// Forced detail refreshes call upstream providers, so bound them even when
+	// a bulk reset asks for many programs at once.
+	maxConcurrentProgramRefreshes = 4
+	userAgent                     = "Reconner/1.3 (+https://github.com/rootdr-backup/Reconner)"
 )
 
 // Endpoints are variables so provider contract tests can use httptest without
@@ -158,12 +161,19 @@ type HistoryEnvelope struct {
 type ScopeEventNotify func(ctx context.Context, targetID, programID, eventID, eventType, identifier string)
 
 type Service struct {
-	db           *database.DB
-	client       *http.Client
-	log          *logger.Logger
-	mu           sync.Mutex
-	detailMu     sync.Mutex
-	detailLocks  map[string]*sync.Mutex
+	db       *database.DB
+	client   *http.Client
+	log      *logger.Logger
+	mu       sync.Mutex
+	detailMu sync.Mutex
+	// detailLocks is one context-aware semaphore per program. A plain mutex
+	// cannot be interrupted by a request deadline when a bulk reset refreshes
+	// many programs at once, so both EnsureDetails and RefreshProgramDetails
+	// acquire these gates with ctx.
+	detailLocks map[string]*detailGate
+	// refreshSlots bounds forced provider refreshes independently of the
+	// per-program gates; its wait is context-aware too.
+	refreshSlots chan struct{}
 	indexMu      sync.Mutex
 	indexState   DetailIndexStatus
 	indexRetry   map[string]time.Time
@@ -181,8 +191,105 @@ func NewService(db *database.DB, log *logger.Logger) *Service {
 		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 			MaxIdleConns: 20, MaxIdleConnsPerHost: 6, IdleConnTimeout: 60 * time.Second,
 		}},
-		log: log, detailLocks: map[string]*sync.Mutex{}, indexRetry: map[string]time.Time{},
+		log: log, detailLocks: map[string]*detailGate{}, indexRetry: map[string]time.Time{},
+		refreshSlots: make(chan struct{}, maxConcurrentProgramRefreshes),
 	}
+}
+
+// detailGate is a context-aware mutex: a buffered channel with capacity one.
+// The acquire wait honours ctx, so a caller's deadline bounds lock contention
+// just as it bounds the upstream fetch itself.
+type detailGate struct {
+	slots chan struct{}
+}
+
+func newDetailGate() *detailGate { return &detailGate{slots: make(chan struct{}, 1)} }
+
+// acquire takes the gate or returns ctx.Err(). The returned release is safe to
+// call exactly once and must be deferred immediately by the caller.
+func (g *detailGate) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case g.slots <- struct{}{}:
+		return func() { <-g.slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// acquireRefreshSlot holds one of the bounded forced-refresh slots until the
+// returned release func is called. The wait honours ctx so an overall request
+// deadline bounds queueing; no other lock is held while waiting here.
+func (s *Service) acquireRefreshSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.detailMu.Lock()
+	if s.refreshSlots == nil {
+		s.refreshSlots = make(chan struct{}, maxConcurrentProgramRefreshes)
+	}
+	slots := s.refreshSlots
+	s.detailMu.Unlock()
+
+	select {
+	case slots <- struct{}{}:
+		return func() { <-slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// RefreshProgramDetails forces an upstream detail fetch for one program even
+// when EnsureDetails would consider the cached details fresh. It is used when
+// an operator explicitly asks for a program-cache refresh during target reset.
+//
+// A bounded refresh slot is taken before the per-program context-aware gate,
+// so the caller's deadline bounds both queueing and lock contention.
+func (s *Service) RefreshProgramDetails(ctx context.Context, programID string) (Program, error) {
+	if err := ctx.Err(); err != nil {
+		return Program{}, err
+	}
+	// Read the program before locking: the lock is held only for the upstream
+	// fetch and its catalog writes, not for the initial cached lookup.
+	p, err := scanProgram(s.db.QueryRowContext(ctx, "SELECT "+programColumns+" FROM bounty_programs p WHERE p.id=?", programID))
+	if err != nil {
+		return Program{}, err
+	}
+	release, err := s.acquireRefreshSlot(ctx)
+	if err != nil {
+		return Program{}, err
+	}
+	defer release()
+
+	releaseProgram, err := s.detailLock(programID).acquire(ctx)
+	if err != nil {
+		return Program{}, err
+	}
+	defer releaseProgram()
+	if err := ctx.Err(); err != nil {
+		return Program{}, err
+	}
+
+	// Deliberately bypass the detailFresh check: a forced refresh always
+	// consults the provider.
+	switch p.Provider {
+	case "hackerone":
+		err = s.enrichHackerOneProgram(ctx, &p)
+	case "bugcrowd":
+		err = s.enrichBugcrowdProgram(ctx, &p)
+	case "intigriti":
+		err = s.enrichIntigritiProgram(ctx, &p)
+	case "yeswehack":
+		err = s.enrichYesWeHackProgram(ctx, &p)
+	default:
+		return Program{}, fmt.Errorf("unsupported bounty provider %q", p.Provider)
+	}
+	if err != nil {
+		return Program{}, err
+	}
+	return p, nil
 }
 
 // SetScopeEventNotify wires an optional callback fired for every NEWLY

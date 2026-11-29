@@ -269,6 +269,20 @@ func loadAllTargetProgramLogos(ctx context.Context, db *database.DB, targetIDs [
 	return logos, nil
 }
 
+// targetWithActivity decorates the public Target shape with a live scheduler
+// signal. It is runtime state (not a stored column), so it lives in the API
+// response type instead of models.Target. The UI uses it to gate destructive
+// actions such as Reset while a scan or watch round is admitted.
+type targetWithActivity struct {
+	models.Target
+	HasActiveTask bool `json:"has_active_task"`
+}
+
+func (h *Handler) targetWithActivity(t models.Target) targetWithActivity {
+	active := h != nil && h.sched != nil && h.sched.HasActiveTask(t.ID)
+	return targetWithActivity{Target: t, HasActiveTask: active}
+}
+
 func (h *Handler) handleListTargets(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	search := q.Get("search")
@@ -383,13 +397,15 @@ func (h *Handler) handleListTargets(w http.ResponseWriter, r *http.Request) {
 	// Logo enrichment is cosmetic: a failure in the auxiliary bounty query
 	// must not make the whole target list unavailable.
 	logoMap, _ := loadAllTargetProgramLogos(r.Context(), h.db, targetIDs)
+	out := make([]targetWithActivity, len(targets))
 	for i := range targets {
 		targets[i].ExcludeScope = manualMap[targets[i].ID]
 		targets[i].ManagedExclusions = managedMap[targets[i].ID]
 		targets[i].ProgramLogoURL = logoMap[targets[i].ID]
+		out[i] = h.targetWithActivity(targets[i])
 	}
 
-	h.writeSuccess(w, targets)
+	h.writeSuccess(w, out)
 }
 
 func (h *Handler) handleCreateTarget(w http.ResponseWriter, r *http.Request) {
@@ -619,6 +635,7 @@ func (h *Handler) handleGetTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	t.ScanHeaders = map[string]string{}
 	_ = json.Unmarshal([]byte(scanHeadersJSON), &t.ScanHeaders)
+	// The detail response carries the same live activity flag as the list.
 	if lastScan != nil {
 		parsed, _ := time.Parse("2006-01-02T15:04:05Z", *lastScan)
 		t.LastScanAt = &parsed
@@ -628,7 +645,7 @@ func (h *Handler) handleGetTarget(w http.ResponseWriter, r *http.Request) {
 		t.MonitorLastRun = &parsed
 	}
 
-	h.writeSuccess(w, t)
+	h.writeSuccess(w, h.targetWithActivity(t))
 }
 
 func (h *Handler) handleUpdateTarget(w http.ResponseWriter, r *http.Request) {

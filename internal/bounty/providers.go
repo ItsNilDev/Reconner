@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -456,12 +455,15 @@ func (s *Service) EnsureDetails(ctx context.Context, programID string) error {
 	return s.ensureDetails(ctx, programID, detailRefreshAge)
 }
 
-func (s *Service) detailLock(programID string) *sync.Mutex {
+// detailLock returns the context-aware gate for one program, creating it on
+// first use. Call acquire(ctx) on it rather than Lock() so a waiting caller can
+// be released by its own deadline.
+func (s *Service) detailLock(programID string) *detailGate {
 	s.detailMu.Lock()
 	defer s.detailMu.Unlock()
 	lock := s.detailLocks[programID]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = newDetailGate()
 		s.detailLocks[programID] = lock
 	}
 	return lock
@@ -477,9 +479,11 @@ func (s *Service) ensureDetails(ctx context.Context, programID string, maxAge ti
 	if detailFresh {
 		return nil
 	}
-	lock := s.detailLock(programID)
-	lock.Lock()
-	defer lock.Unlock()
+	release, err := s.detailLock(programID).acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Another request may have completed while this one waited.
 	var detail, providerUpdated sql.NullTime
 	if err := s.db.QueryRowContext(ctx, `SELECT detail_synced_at,provider_updated_at FROM bounty_programs WHERE id=?`, programID).Scan(&detail, &providerUpdated); err == nil &&

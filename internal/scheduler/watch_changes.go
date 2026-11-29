@@ -330,7 +330,9 @@ func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID stri
 			}
 		}
 	}
-	if len(notifyHosts) > 0 {
+	// The quiet round still writes its audit rows above; it only suppresses the
+	// bell, the notification_created broadcast and the Telegram new-host alert.
+	if len(notifyHosts) > 0 && !scanner.NotificationsQuiet(ctx, s.db, targetID) {
 		var domain string
 		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(TRIM(name),''), domain) FROM targets WHERE id=?`, targetID).Scan(&domain); err != nil {
 			s.logger.Warn("watch new-host: target display lookup failed", "target_id", targetID, "error", err)

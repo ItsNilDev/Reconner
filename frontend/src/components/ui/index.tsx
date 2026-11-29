@@ -149,6 +149,7 @@ export const Modal = ({ open, onClose, title, children, footer, width='md', body
 }) => {
   const w = { sm:'max-w-sm', md:'max-w-md', lg:'max-w-2xl', xl:'max-w-4xl', '2xl':'max-w-6xl' }
   const titleID = useId()
+  const dialogRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
@@ -157,17 +158,58 @@ export const Modal = ({ open, onClose, title, children, footer, width='md', body
     const releaseLock = acquireScrollLock()
     const unregisterEscape = registerEscapeClose(() => onCloseRef.current())
     if (bodyRef.current) bodyRef.current.scrollTop = 0
+
+    // Keep keyboard focus inside the dialog for its whole lifetime, and give
+    // it back to whatever was focused before the dialog opened. Nested
+    // dialogs/drawers take over the trap by being the last role=dialog in the
+    // document, so an inner layer never fights the one underneath it.
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const dialog = dialogRef.current
+    if (dialog) {
+      const focusables = getFocusableElements(dialog)
+      ;(focusables[0] ?? dialog).focus()
+    }
+
+    const handleTab = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return
+      const currentDialog = dialogRef.current
+      if (!currentDialog) return
+      const topDialog = Array.from(document.querySelectorAll('[role="dialog"]')).pop()
+      if (topDialog && topDialog !== currentDialog) return
+
+      const focusables = getFocusableElements(currentDialog)
+      if (focusables.length === 0) {
+        event.preventDefault()
+        currentDialog.focus()
+        return
+      }
+      const active = document.activeElement
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (event.shiftKey) {
+        if (!active || !currentDialog.contains(active) || active === first || active === currentDialog) {
+          event.preventDefault()
+          last.focus()
+        }
+      } else if (!active || !currentDialog.contains(active) || active === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', handleTab)
     return () => {
+      document.removeEventListener('keydown', handleTab)
       unregisterEscape()
       releaseLock()
+      if (prevFocused?.isConnected) prevFocused.focus()
     }
   }, [open])
   if (!open) return null
   return createPortal(
     <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center overflow-hidden p-2 sm:p-4">
       <button type="button" aria-label="Close dialog" tabIndex={-1} className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose}/>
-      <div role="dialog" aria-modal="true" aria-labelledby={title ? titleID : undefined}
-        className={cn('relative flex min-h-0 max-h-[calc(100dvh-1rem)] w-full flex-col overflow-hidden rounded-2xl border border-border bg-surface-2 shadow-2xl sm:max-h-[calc(100dvh-2rem)]', w[width])}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={title ? titleID : undefined} tabIndex={-1}
+        className={cn('relative flex min-h-0 max-h-[calc(100dvh-1rem)] w-full flex-col overflow-hidden rounded-2xl border border-border bg-surface-2 shadow-2xl focus:outline-none sm:max-h-[calc(100dvh-2rem)]', w[width])}>
         {title && <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-4 border-b border-border shrink-0"><h2 id={titleID} className="text-base font-semibold truncate min-w-0" title={title}>{title}</h2><button type="button" onClick={onClose} aria-label="Close" className="grid place-items-center w-8 h-8 rounded-lg text-text-muted hover:text-text-primary hover:bg-white/[.05] transition-colors shrink-0">✕</button></div>}
         <div ref={bodyRef} data-modal-scroll-region className={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5', bodyClassName)}>{children}</div>
         {footer && <div className="shrink-0 border-t border-border bg-surface-2 px-4 py-3 sm:px-5">{footer}</div>}

@@ -319,25 +319,7 @@ func (s *SubdomainScanner) Run(ctx context.Context, targetID, domain string, log
 	// SCOPE instead (the grouped scope_landed message), which is the signal the
 	// operator actually acts on.
 	if startSubCount > 0 && !watchMode {
-		afterNames := s.existingSubdomainSet(ctx, targetID)
-		newNames := newSubdomainNames(beforeNames, afterNames)
-		if n := len(newNames); n > 0 {
-			body := fmt.Sprintf("%d new subdomain(s) found on %s", n, domain)
-			meta := newSubdomainMetadata(newNames, n)
-			changeID := uuid.NewString()
-			notifyWithIdentity(s.db, targetID, "new_host", notificationTitle("new_host"),
-				body, domain, "medium", meta, changeID, "", body)
-			// One authoritative feed event carries the discovery. Bell and
-			// Telegram summaries attach to the same durable id, so replaying
-			// delivery cannot create a second announcement.
-			if s.broadcast != nil {
-				s.broadcast("notification_created", map[string]any{
-					"target_id": targetID, "type": "new_host", "severity": "medium",
-					"change_id": changeID, "old_value": "", "new_value": body,
-					"url": domain, "hosts": newNames,
-				})
-			}
-		}
+		s.notifyNewHosts(ctx, targetID, domain, beforeNames)
 	}
 
 	// A watch round where EVERY enabled discovery source failed must FAIL, not
@@ -348,6 +330,41 @@ func (s *SubdomainScanner) Run(ctx context.Context, targetID, domain string, log
 		return fmt.Errorf("every enabled discovery source failed (no working tool, no API key, or all sources errored)")
 	}
 	return nil
+}
+
+// notifyNewHosts raises the operator-facing bell row and the feed event for
+// genuinely new subdomains found during a deep enumeration. A quiet target
+// keeps the discovered rows but emits neither the bell row nor the
+// notification_created broadcast. The logic lives in its own method so the
+// quiet contract can be exercised without running network-backed discovery
+// sources (Run always queries passive sources in deep mode, and watch mode
+// deliberately skips this notification).
+func (s *SubdomainScanner) notifyNewHosts(ctx context.Context, targetID, domain string, beforeNames map[string]bool) {
+	afterNames := s.existingSubdomainSet(ctx, targetID)
+	newNames := newSubdomainNames(beforeNames, afterNames)
+	if len(newNames) == 0 {
+		return
+	}
+	body := fmt.Sprintf("%d new subdomain(s) found on %s", len(newNames), domain)
+	// A quiet round records discoveries but emits neither the bell row
+	// nor the feed event that drives Telegram.
+	if NotificationsQuiet(ctx, s.db, targetID) {
+		return
+	}
+	meta := newSubdomainMetadata(newNames, len(newNames))
+	changeID := uuid.NewString()
+	notifyWithIdentity(s.db, targetID, "new_host", notificationTitle("new_host"),
+		body, domain, "medium", meta, changeID, "", body)
+	// One authoritative feed event carries the discovery. Bell and
+	// Telegram summaries attach to the same durable id, so replaying
+	// delivery cannot create a second announcement.
+	if s.broadcast != nil {
+		s.broadcast("notification_created", map[string]any{
+			"target_id": targetID, "type": "new_host", "severity": "medium",
+			"change_id": changeID, "old_value": "", "new_value": body,
+			"url": domain, "hosts": newNames,
+		})
+	}
 }
 
 // countSubdomains returns how many subdomains are currently stored for a target.

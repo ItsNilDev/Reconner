@@ -3,11 +3,14 @@ package bounty
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2139,5 +2142,345 @@ func TestHistoryEnvelopeProgramNamesAndPagination(t *testing.T) {
 	}
 	if tgtEnv.ProgramNames[p1.ID] != "Envelope One" || tgtEnv.ProgramNames[p2.ID] != "Envelope Two" {
 		t.Fatalf("target envelope program_names missing expected entries: %v", tgtEnv.ProgramNames)
+	}
+}
+
+// Two projects share one program. After a reset on only one of them, the
+// rowid watermark must hide old revisions for that project while the other
+// still sees the full shared catalog history -- even when every revision was
+// recorded in the same second as the reset.
+func TestTargetHistoryRowIDWatermarkSameSecond(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	p := Program{
+		Provider:   "bugcrowd",
+		ExternalID: "reset-hist",
+		Handle:     "reset",
+		Name:       "Reset History",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "r1", Identifier: "a.reset.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true},
+			{ExternalID: "r2", Identifier: "c.reset.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+
+	// Each project gets a distinct domain (targets.domain is UNIQUE) while
+	// both stay linked to the same program.
+	createProject := func(name, assetID string) string {
+		t.Helper()
+		id, err := svc.CreateProject(ctx, 0, p.ID, CreateProjectRequest{
+			Name: name, AssetIDs: []string{assetID}, WatchOnly: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	resetTarget := createProject("Reset target", p.Assets[0].ID)
+	otherTarget := createProject("Other target", p.Assets[1].ID)
+
+	// A second upstream revision, then force both revisions into the exact
+	// same second as the reset so a timestamp comparison cannot work.
+	p.Assets = append(p.Assets, Asset{ExternalID: "r3", Identifier: "b.reset.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true})
+	storeTestProgram(t, svc, &p)
+	sameSecond := "2026-01-02 03:04:05"
+	if _, err := db.Exec(`UPDATE bounty_program_revisions SET recorded_at=? WHERE program_id=?`, sameSecond, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	var distinctTimestamps, revisionCount int
+	if err := db.QueryRow(`SELECT COUNT(DISTINCT recorded_at), COUNT(*) FROM bounty_program_revisions WHERE program_id=?`, p.ID).Scan(&distinctTimestamps, &revisionCount); err != nil {
+		t.Fatal(err)
+	}
+	if distinctTimestamps != 1 || revisionCount != 2 {
+		t.Fatalf("fixture: revisions=%d distinct_timestamps=%d, want 2/1", revisionCount, distinctTimestamps)
+	}
+
+	var firstRowID, lastRowID int64
+	if err := db.QueryRow(`SELECT MIN(rowid), MAX(rowid) FROM bounty_program_revisions WHERE program_id=?`, p.ID).Scan(&firstRowID, &lastRowID); err != nil {
+		t.Fatal(err)
+	}
+	if firstRowID == lastRowID {
+		t.Fatal("fixture: expected two distinct revision rowids")
+	}
+	var newestID string
+	if err := db.QueryRow(`SELECT id FROM bounty_program_revisions WHERE program_id=? ORDER BY rowid DESC LIMIT 1`, p.ID).Scan(&newestID); err != nil {
+		t.Fatal(err)
+	}
+	// This mirrors the reset write: a rowid watermark plus a (deliberately
+	// useless for history filtering) reset timestamp.
+	if _, err := db.Exec(`UPDATE project_programs SET history_reset_rowid=?, history_reset_at=? WHERE target_id=? AND program_id=?`,
+		firstRowID, sameSecond, resetTarget, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	resetEnv, err := svc.ListTargetHistoryEnvelope(ctx, resetTarget, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resetEnv.HasLinkedProgram || resetEnv.Total != 1 || len(resetEnv.Revisions) != 1 || resetEnv.HasMore {
+		t.Fatalf("reset target envelope: linked=%v total=%d len=%d has_more=%v, want true/1/1/false",
+			resetEnv.HasLinkedProgram, resetEnv.Total, len(resetEnv.Revisions), resetEnv.HasMore)
+	}
+	if resetEnv.Revisions[0].ID != newestID {
+		t.Fatalf("reset target kept revision %q, want only %q", resetEnv.Revisions[0].ID, newestID)
+	}
+
+	pagedEnv, err := svc.ListTargetHistoryEnvelope(ctx, resetTarget, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pagedEnv.Total != 1 || len(pagedEnv.Revisions) != 1 || pagedEnv.HasMore {
+		t.Fatalf("paged reset envelope: total=%d len=%d has_more=%v, want 1/1/false", pagedEnv.Total, len(pagedEnv.Revisions), pagedEnv.HasMore)
+	}
+
+	otherEnv, err := svc.ListTargetHistoryEnvelope(ctx, otherTarget, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherEnv.Total != 2 || len(otherEnv.Revisions) != 2 {
+		t.Fatalf("unreset target lost shared history: total=%d len=%d, want 2/2", otherEnv.Total, len(otherEnv.Revisions))
+	}
+}
+
+func TestRefreshProgramDetailsBypassesFreshnessGate(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+	detailCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var request struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if strings.Contains(request.Query, "ReconnerProgramScope") {
+			detailCalls++
+			_, _ = w.Write([]byte(`{"data":{"team":{"structured_scopes":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[
+				{"id":"fresh-1","asset_identifier":"fresh.refresh.test","asset_type":"DOMAIN","eligible_for_submission":true,"eligible_for_bounty":true}
+			]}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[]}}}`))
+	}))
+	defer server.Close()
+	old := hackerOneGraphQLURL
+	hackerOneGraphQLURL = server.URL
+	t.Cleanup(func() { hackerOneGraphQLURL = old })
+
+	p := Program{
+		Provider:   "hackerone",
+		ExternalID: "refresh-1",
+		Handle:     "refresh",
+		Name:       "Refresh Program",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "old-1", Identifier: "old.refresh.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+
+	if err := svc.EnsureDetails(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if detailCalls != 0 {
+		t.Fatalf("EnsureDetails refetched fresh details: %d calls", detailCalls)
+	}
+
+	refreshed, err := svc.RefreshProgramDetails(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detailCalls != 1 {
+		t.Fatalf("forced refresh did not bypass the 24h gate: %d calls", detailCalls)
+	}
+	if refreshed.ID != p.ID || refreshed.DetailSyncedAt == nil || len(refreshed.Assets) != 1 || refreshed.Assets[0].Identifier != "fresh.refresh.test" {
+		t.Fatalf("unexpected refreshed program: id=%q synced=%v assets=%+v", refreshed.ID, refreshed.DetailSyncedAt, refreshed.Assets)
+	}
+	var activeFresh int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM bounty_program_assets WHERE program_id=? AND active=1 AND identifier='fresh.refresh.test'`, p.ID).Scan(&activeFresh); err != nil {
+		t.Fatal(err)
+	}
+	if activeFresh != 1 {
+		t.Fatalf("refreshed scope was not persisted: %d active rows", activeFresh)
+	}
+
+	// EnsureDetails itself must still trust the refreshed cache.
+	if err := svc.EnsureDetails(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if detailCalls != 1 {
+		t.Fatalf("EnsureDetails behaviour changed: %d calls", detailCalls)
+	}
+}
+
+func TestRefreshProgramDetailsSemaphoreBoundsWaits(t *testing.T) {
+	svc, _ := testCatalog(t)
+	ctx := context.Background()
+	const programCount = 6
+	ids := make([]string, programCount)
+	for i := range ids {
+		p := Program{
+			Provider:   "hackerone",
+			ExternalID: fmt.Sprintf("sem-%d", i),
+			Handle:     fmt.Sprintf("sem-%d", i),
+			Name:       fmt.Sprintf("Semaphore %d", i),
+			Status:     "live",
+			Assets: []Asset{{
+				ExternalID: "scope-1", Identifier: fmt.Sprintf("sem%d.test", i), AssetType: "DOMAIN",
+				InScope: true, EligibleSubmission: true, Active: true,
+			}},
+		}
+		storeTestProgram(t, svc, &p)
+		ids[i] = p.ID
+	}
+
+	arrived := make(chan struct{}, programCount)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var request struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if strings.Contains(request.Query, "ReconnerProgramScope") {
+			arrived <- struct{}{}
+			<-release
+			_, _ = w.Write([]byte(`{"data":{"team":{"structured_scopes":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[
+				{"id":"s1","asset_identifier":"sem.test","asset_type":"DOMAIN","eligible_for_submission":true}
+			]}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[]}}}`))
+	}))
+	defer server.Close()
+	// Route the provider through this test's own client instead of mutating the
+	// package-level endpoint variable while goroutines are running.
+	if err := useProviderServer(svc, server.URL); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, programCount)
+	results := make(chan error, programCount)
+	for i, id := range ids {
+		// In-flight refreshes get a generous deadline. Queued ones still get a
+		// deadline (that is the contract under test), but it is long enough not
+		// to be a flaky timing window: the provider stays blocked until every
+		// queued call has already returned with DeadlineExceeded.
+		timeout := 2 * time.Second
+		if i < maxConcurrentProgramRefreshes {
+			timeout = 15 * time.Second
+		}
+		go func(id string, timeout time.Duration) {
+			started <- struct{}{}
+			refreshCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			_, err := svc.RefreshProgramDetails(refreshCtx, id)
+			results <- err
+		}(id, timeout)
+	}
+	for i := 0; i < programCount; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d refreshes goroutines started", i)
+		}
+	}
+
+	for i := 0; i < maxConcurrentProgramRefreshes; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d refreshes reached the provider", i)
+		}
+	}
+
+	// Every queued call must be released by its OWN deadline while the provider
+	// is still occupied. No 100ms "nothing arrived" window: once these results
+	// are in, any extra provider call would still be stuck in the handler
+	// waiting on release, so a non-blocking channel read is deterministic.
+	for i := 0; i < programCount-maxConcurrentProgramRefreshes; i++ {
+		select {
+		case err := <-results:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("queued refresh error = %v, want deadline exceeded", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("queued refresh did not honour the request deadline")
+		}
+	}
+	select {
+	case <-arrived:
+		t.Fatal("more refreshes reached the provider than the semaphore allows")
+	default:
+	}
+
+	releaseAll()
+	for i := 0; i < maxConcurrentProgramRefreshes; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Errorf("in-flight refresh failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("in-flight refresh did not finish after the provider was released")
+		}
+	}
+}
+
+func TestReconcileProjectSuppressesNotificationsDuringQuietRun(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+	p := Program{
+		Provider:   "bugcrowd",
+		ExternalID: "quiet-reconcile",
+		Handle:     "quiet",
+		Name:       "Quiet Reconcile",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "q1", Identifier: "a.quiet.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+	projectID, err := svc.CreateProject(ctx, 0, p.ID, CreateProjectRequest{
+		Name: "Quiet project", AssetIDs: []string{p.Assets[0].ID}, WatchOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	broadcasts := 0
+	svc.SetScopeNotificationCallback(func(_, _, _ string) { broadcasts++ })
+	countNotifications := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE target_id=? AND type='bounty_scope_change'`, projectID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	if _, err := db.Exec(`UPDATE targets SET quiet_until_first_run=1, quiet_set_at=CURRENT_TIMESTAMP WHERE id=?`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateQuietCache(projectID)
+	p.Assets = append(p.Assets, Asset{ExternalID: "q2", Identifier: "b.quiet.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true})
+	storeTestProgram(t, svc, &p)
+	if n := countNotifications(); n != 0 || broadcasts != 0 {
+		t.Fatalf("quiet run emitted notifications=%d broadcasts=%d, want 0/0", n, broadcasts)
+	}
+
+	// Once the quiet window is gone, the same path notifies normally.
+	if _, err := db.Exec(`UPDATE targets SET quiet_until_first_run=0, quiet_set_at=NULL WHERE id=?`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateQuietCache(projectID)
+	p.Assets = append(p.Assets, Asset{ExternalID: "q3", Identifier: "c.quiet.test", AssetType: "DOMAIN", InScope: true, EligibleSubmission: true, Active: true})
+	storeTestProgram(t, svc, &p)
+	if n := countNotifications(); n != 1 || broadcasts != 1 {
+		t.Fatalf("normal run emitted notifications=%d broadcasts=%d, want 1/1", n, broadcasts)
 	}
 }

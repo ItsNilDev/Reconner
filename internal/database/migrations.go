@@ -228,6 +228,11 @@ func RunMigrations(db *DB) error {
 		alterAssetsAddInitialImport,
 		alterWatchScopeEventsAddArchived,
 		alterBountyScopeEventsAddDecisionSource,
+		// Target reset watermarks and quiet first-run window.
+		alterProjectProgramsAddHistoryResetAt,
+		alterProjectProgramsAddHistoryResetRowID,
+		alterTargetsAddQuietUntilFirstRun,
+		alterTargetsAddQuietSetAt,
 	}
 
 	for i, m := range migrations {
@@ -2458,6 +2463,19 @@ const alterAssetsAddInitialImport = `ALTER TABLE assets ADD COLUMN initial_impor
 const alterWatchScopeEventsAddArchived = `ALTER TABLE watch_scope_events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`
 
 const alterBountyScopeEventsAddDecisionSource = `ALTER TABLE bounty_scope_events ADD COLUMN decision_source TEXT NOT NULL DEFAULT '';`
+
+// history_reset_at records when a project's program history was reset;
+// history_reset_rowid is the durable watermark that actually filters the
+// shared bounty_program_revisions table. The rowid (not recorded_at) avoids
+// hiding legitimate same-second revisions after a reset.
+const alterProjectProgramsAddHistoryResetAt = `ALTER TABLE project_programs ADD COLUMN history_reset_at DATETIME;`
+const alterProjectProgramsAddHistoryResetRowID = `ALTER TABLE project_programs ADD COLUMN history_reset_rowid INTEGER;`
+
+// The first automatic scan/watch round after a reset records results but sends
+// no notifications. quiet_set_at bounds that suppression to 24 hours so deep
+// projects that never get an automatic round do not stay quiet forever.
+const alterTargetsAddQuietUntilFirstRun = `ALTER TABLE targets ADD COLUMN quiet_until_first_run INTEGER NOT NULL DEFAULT 0;`
+const alterTargetsAddQuietSetAt = `ALTER TABLE targets ADD COLUMN quiet_set_at DATETIME;`
 
 const createBountyProgramRevisionsTable = `
 CREATE TABLE IF NOT EXISTS bounty_program_revisions (

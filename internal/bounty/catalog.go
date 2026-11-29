@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -754,7 +755,7 @@ func (s *Service) ListTargetHistoryEnvelope(ctx context.Context, targetID string
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)
 			FROM bounty_program_revisions r
 			JOIN project_programs pp ON pp.program_id=r.program_id
-			WHERE pp.target_id=?`, targetID).Scan(&total); err != nil {
+			WHERE pp.target_id=? AND (pp.history_reset_rowid IS NULL OR r.rowid > pp.history_reset_rowid)`, targetID).Scan(&total); err != nil {
 			return HistoryEnvelope{}, err
 		}
 		rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.program_id,COALESCE(p.name,''),COALESCE(p.provider,''),
@@ -763,7 +764,7 @@ func (s *Service) ListTargetHistoryEnvelope(ctx context.Context, targetID string
 			FROM bounty_program_revisions r
 			JOIN project_programs pp ON pp.program_id=r.program_id
 			LEFT JOIN bounty_programs p ON p.id=r.program_id
-			WHERE pp.target_id=?
+			WHERE pp.target_id=? AND (pp.history_reset_rowid IS NULL OR r.rowid > pp.history_reset_rowid)
 			ORDER BY r.recorded_at DESC, r.rowid DESC
 			LIMIT ? OFFSET ?`, targetID, limit, offset)
 		if err != nil {
@@ -1230,6 +1231,16 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 		}
 	}
 	if added+removed+modified+ruleAdded+ruleRemoved > 0 {
+		// A reset target's first automatic round records the change but stays
+		// silent. This guard covers both the in-app row and its broadcast.
+		quiet, err := TargetNotificationsQuiet(ctx, s.db, targetID)
+		if err != nil {
+			// Fail open: a suppression lookup error must not drop a real alert.
+			quiet = false
+		}
+		if quiet {
+			return nil
+		}
 		body := fmt.Sprintf("%s scope changed: %d added, %d removed, %d modified, %d rules added, %d rules withdrawn. New assets require approval; removed assets were suspended.", p.Name, added, removed, modified, ruleAdded, ruleRemoved)
 		if watchOnly == 1 {
 			body = fmt.Sprintf("%s scope changed: %d added, %d removed, %d modified, %d rules added, %d rules withdrawn. Eligible web additions were auto-approved; removed assets were suspended.", p.Name, added, removed, modified, ruleAdded, ruleRemoved)
@@ -1254,6 +1265,72 @@ func (s *Service) reconcileProject(ctx context.Context, targetID, programID stri
 		}
 	}
 	return nil
+}
+
+// QuietStatusQuerier is the minimal DB surface needed to check the reset quiet
+// window. Both *sql.DB and *database.DB satisfy it.
+type QuietStatusQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// quietCacheTTL bounds how long a suppression lookup is reused. Reconciliation
+// checks this on every scope change; a one-second cache keeps bulk imports from
+// re-issuing the same SQLite query while healing quickly if invalidation is
+// missed. Database errors are never cached so callers keep failing open.
+const quietCacheTTL = time.Second
+
+type quietCacheEntry struct {
+	quiet   bool
+	expires time.Time
+}
+
+var (
+	quietCacheMu sync.Mutex
+	quietCache   = make(map[string]quietCacheEntry)
+)
+
+// InvalidateQuietCache drops every cached suppression lookup for targetID.
+// The API reset handler calls it right after setting or clearing the flag so a
+// queued notification sees the new state immediately, not up to a second later.
+func InvalidateQuietCache(targetID string) {
+	if targetID == "" {
+		return
+	}
+	quietCacheMu.Lock()
+	delete(quietCache, targetID)
+	quietCacheMu.Unlock()
+}
+
+// TargetNotificationsQuiet reports whether targetID is inside the quiet
+// first-run window created by a project reset: the flag is set and was set
+// within the last 24 hours. Notification producers call it before inserting a
+// notification or broadcasting notification_created so the first automatic
+// scan/watch round after a reset stays silent while still recording results.
+func TargetNotificationsQuiet(ctx context.Context, q QuietStatusQuerier, targetID string) (bool, error) {
+	if targetID == "" {
+		return false, nil
+	}
+	quietCacheMu.Lock()
+	entry, ok := quietCache[targetID]
+	quietCacheMu.Unlock()
+	if ok && time.Now().Before(entry.expires) {
+		return entry.quiet, nil
+	}
+
+	var active int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM targets WHERE id=? AND COALESCE(quiet_until_first_run,0)=1
+		AND quiet_set_at > datetime('now','-24 hours')`, targetID).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	quiet := active == 1
+	quietCacheMu.Lock()
+	quietCache[targetID] = quietCacheEntry{quiet: quiet, expires: time.Now().Add(quietCacheTTL)}
+	quietCacheMu.Unlock()
+	return quiet, nil
 }
 
 func normalizeScopeIdentifier(identifier string) string {
@@ -1842,7 +1919,7 @@ func (s *Service) ReconcileBreadthPendingEvents(ctx context.Context, targetID st
 	}
 	type pendingCandidate struct {
 		id, programID, programAssetID, eventType, identifier string
-		assetType, assetIdentifier                         string
+		assetType, assetIdentifier                           string
 		active, inScope, eligibleSubmission                  int
 		proposedRawHash, currentRawHash                      string
 	}

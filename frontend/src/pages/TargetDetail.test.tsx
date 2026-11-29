@@ -1,9 +1,11 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import TargetDetail from './TargetDetail'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ws } from '../lib/websocket'
+import { useAuthStore } from '../store/auth'
 import type { Asset, Subdomain, Target, TargetBountyHistory } from '../types'
 function ok(data: unknown) {
   return new Response(JSON.stringify({ success: true, data }), {
@@ -933,4 +935,200 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
     fireEvent.click(within(bountyRow).getByRole('button', { name: 'Delete' }))
     await waitFor(() => expect(deletedAssetId).toBe('a-bounty'))
   })
+})
+
+describe('TargetDetail reset', () => {
+  afterEach(() => useAuthStore.setState({ user: null }))
+
+  it('disables Reset with an explained tooltip while a scan is running or paused', async () => {
+    for (const scan_status of ['running', 'paused']) {
+      const fetchMock = mockBaseEndpoints(() => pageResp([], 0), { scan_status })
+      vi.stubGlobal('fetch', fetchMock)
+      renderTargetDetail()
+      await screen.findByText('Acme Program')
+      const reset = screen.getByRole('button', { name: 'Reset' })
+      expect(reset).toBeDisabled()
+      expect(reset).toHaveAttribute('aria-disabled', 'true')
+      expect(reset.parentElement).toHaveAttribute('title', 'Stop or cancel the active scan before resetting')
+      cleanup()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('confirms reset, refreshes the bell, and reloads target/assets/history/graph/tab', async () => {
+    useAuthStore.setState({ user: { id: 1, username: 'admin', role: 'admin' } })
+    let resetBody: { refresh_program_cache: boolean } | null = null
+    const subdomainCalls = { count: 0 }
+    const fetchMock = mockBaseEndpoints(
+      url => {
+        if (url.pathname === '/api/targets/t1/subdomains') {
+          subdomainCalls.count++
+          return pageResp(makeSubdomains(1, 1), 1)
+        }
+        return pageResp([], 0)
+      },
+      {},
+      {
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1/reset' && init?.method === 'POST') {
+            resetBody = JSON.parse(String(init.body))
+            return ok({ id: 't1', assets: 7, refreshed_programs: 0 })
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderTargetDetail()
+    await screen.findByText('Acme Program')
+    const changed = vi.fn()
+    window.addEventListener('recon:notifications-changed', changed)
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    const dialog = screen.getByRole('dialog', { name: 'Reset Project' })
+    expect(within(dialog).getByText(/Pending scans are cancelled and removed/)).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('Refresh upstream bounty program cache before re-populating')).toBeChecked()
+    await user.click(within(dialog).getByRole('button', { name: 'Reset project' }))
+
+    await waitFor(() => expect(resetBody).toEqual({ refresh_program_cache: true }))
+    expect(changed).toHaveBeenCalled()
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    const paths = fetchMock.mock.calls.map(([input]) => new URL(String(input), 'http://localhost').pathname)
+    const count = (p: string) => paths.filter(x => x === p).length
+    expect(count('/api/targets/t1')).toBeGreaterThanOrEqual(2)
+    expect(count('/api/targets/t1/assets')).toBeGreaterThanOrEqual(2)
+    expect(count('/api/targets/t1/graph')).toBeGreaterThanOrEqual(2)
+    expect(count('/api/targets/t1/bounty-history')).toBeGreaterThanOrEqual(2)
+    expect(subdomainCalls.count).toBeGreaterThanOrEqual(2)
+    window.removeEventListener('recon:notifications-changed', changed)
+  })
+
+  it('proves the post-reset reload rewinds tab pagination to page 1, not just request counts', async () => {
+    const subdomainQueries: string[] = []
+    let resetCalled = 0
+    const fetchMock = mockBaseEndpoints(
+      url => {
+        subdomainQueries.push(url.search)
+        const limit = Number(url.searchParams.get('limit') || '200')
+        const offset = Number(url.searchParams.get('offset') || '0')
+        return pageResp(makeSubdomains(offset, limit), 700, 1, limit)
+      },
+      {},
+      {
+        onRequest: (url, init) => {
+          if (url.pathname === '/api/targets/t1/reset' && init?.method === 'POST') {
+            resetCalled++
+            return ok({ id: 't1', assets: 7, refreshed_programs: 0 })
+          }
+          return null
+        },
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderTargetDetail()
+    await screen.findByText('Showing 200 of 700')
+
+    // Extend the client window past one page, then reset.
+    await user.click(screen.getByRole('button', { name: 'Load 200 more' }))
+    await screen.findByText('Showing 400 of 700')
+    expect(screen.getByText('host-399.example.com')).toBeInTheDocument()
+    const beforeReset = subdomainQueries.length
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    const dialog = screen.getByRole('dialog', { name: 'Reset Project' })
+    await user.click(within(dialog).getByRole('button', { name: 'Reset project' }))
+    await waitFor(() => expect(resetCalled).toBe(1))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    // The reload must re-request page 1 (never the previous offset) and the
+    // visible pagination must actually collapse back to the first window.
+    await waitFor(() => expect(subdomainQueries.slice(beforeReset)).toContain('?limit=200&page=1'))
+    await screen.findByText('Showing 200 of 700')
+    expect(screen.queryByText('host-200.example.com')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Load 200 more' })).toBeInTheDocument()
+    // The active tab is preserved across the in-place reload.
+    expect(screen.getByRole('button', { name: 'Hosts' })).toHaveClass('bg-accent/15')
+  }, 15000)
+
+  it('blocks Reset for has_active_task even with an idle scan_status, with an accessible reason', async () => {
+    vi.stubGlobal('fetch', mockBaseEndpoints(() => pageResp([], 0), { scan_status: 'idle', has_active_task: true }))
+    renderTargetDetail()
+    await screen.findByText('Acme Program')
+    const reset = screen.getByRole('button', { name: 'Reset' })
+    expect(reset).toBeDisabled()
+    expect(reset).toHaveAttribute('aria-disabled', 'true')
+
+    // A natively disabled button cannot be focused, so its wrapper is the
+    // focusable element that exposes the same explanation to readers.
+    const wrapper = reset.parentElement as HTMLElement
+    expect(wrapper).toHaveAttribute('tabindex', '0')
+    const describedBy = wrapper.getAttribute('aria-describedby')
+    expect(describedBy).toBeTruthy()
+    expect(document.getElementById(describedBy!)).toHaveTextContent(/stop or cancel the active scan/i)
+    expect(reset).toHaveAttribute('aria-describedby', describedBy!)
+  })
+
+  it('does not let a late post-reset response overwrite a newly opened project', async () => {
+    let releaseLate!: () => void
+    const late = new Promise<void>(resolve => { releaseLate = resolve })
+    let t1Gets = 0
+    let t1Graphs = 0
+    let resetCalled = false
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const url = new URL(raw, 'http://localhost')
+      const method = init?.method || 'GET'
+      if (url.pathname === '/api/targets/t1/reset' && method === 'POST') {
+        resetCalled = true
+        return ok({ id: 't1', assets: 3, refreshed_programs: 0 })
+      }
+      if (url.pathname === '/api/targets/t1' && method === 'GET') {
+        t1Gets++
+        if (t1Gets > 1) await late
+        return ok(makeTarget({ name: 'Old Project' }))
+      }
+      if (url.pathname === '/api/targets/t2') return ok(makeTarget({ id: 't2', name: 'New Project' }))
+      if (url.pathname === '/api/targets/t1/graph') {
+        t1Graphs++
+        if (t1Graphs > 1) await late
+      }
+      if (url.pathname === '/api/targets/t2/graph') return ok({ attack_paths: [] })
+      if (url.pathname.endsWith('/assets')) return ok([])
+      if (url.pathname.endsWith('/bounty-history')) {
+        return ok({ revisions: [], events: [], program_names: {}, has_linked_program: false, total: 0, has_more: false, limit: 50, offset: 0 })
+      }
+      if (url.pathname.endsWith('/subdomains')) return pageResp([], 0)
+      return ok({})
+    }))
+
+    function Harness() {
+      const navigate = useNavigate()
+      return (
+        <>
+          <button onClick={() => navigate('/targets/t2')}>Open second project</button>
+          <Routes><Route path="/targets/:id" element={<TargetDetail />} /></Routes>
+        </>
+      )
+    }
+
+    const user = userEvent.setup()
+    render(<MemoryRouter initialEntries={['/targets/t1']}><Harness /></MemoryRouter>)
+    await screen.findByText('Old Project')
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    const dialog = screen.getByRole('dialog', { name: 'Reset Project' })
+    await user.click(within(dialog).getByRole('button', { name: 'Reset project' }))
+    await waitFor(() => expect(resetCalled).toBe(true))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    await user.click(screen.getByRole('button', { name: 'Open second project' }))
+    await screen.findByText('New Project')
+
+    // The reset's GET/graph for t1 resolve only now, after t2 is on screen.
+    await act(async () => { releaseLate() })
+    expect(screen.queryByText('Old Project')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'New Project' })).toBeInTheDocument()
+  }, 15000)
 })

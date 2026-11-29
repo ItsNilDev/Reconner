@@ -874,6 +874,10 @@ type monitorRecordedChange struct {
 	oldStatus  int
 	newStatus  int
 	alertable  bool
+	// notified is true only when the bell row was actually inserted. A reset
+	// target's quiet round records the change but neither inserts nor broadcasts
+	// a notification.
+	notified bool
 }
 
 func insertChangeTx(ctx context.Context, exec execContexter, targetID, rawURL, changeType, oldVal, newVal, severity string) (monitorRecordedChange, error) {
@@ -888,7 +892,12 @@ func insertChangeTx(ctx context.Context, exec execContexter, targetID, rawURL, c
 	}
 
 	alertable := monitorAlertableChange(changeType, oldStatus, newStatus)
-	if alertable {
+	notified := false
+	quiet := false
+	if q, ok := exec.(QuietStatusQuerier); ok {
+		quiet = NotificationsQuiet(ctx, q, targetID)
+	}
+	if alertable && !quiet {
 		title := notificationTitle(changeType)
 		body := rawURL
 		if newVal != "" {
@@ -904,6 +913,7 @@ func insertChangeTx(ctx context.Context, exec execContexter, targetID, rawURL, c
 			uuid.New().String(), targetID, changeType, title, body, rawURL, notifSeverity, changeID, oldVal, newVal); err != nil {
 			return monitorRecordedChange{}, err
 		}
+		notified = true
 	}
 	return monitorRecordedChange{
 		changeID:   changeID,
@@ -915,6 +925,7 @@ func insertChangeTx(ctx context.Context, exec execContexter, targetID, rawURL, c
 		oldStatus:  oldStatus,
 		newStatus:  newStatus,
 		alertable:  alertable,
+		notified:   notified,
 	}, nil
 }
 
@@ -926,7 +937,9 @@ func (s *MonitorScanner) broadcastRecordedChanges(targetID string, events []moni
 	// bell. Routine title and body drift stays in monitoring_changes and Changes.
 	s.broadcast("changes_written", map[string]any{"target_id": targetID, "count": len(events)})
 	for _, ev := range events {
-		if !ev.alertable {
+		// No insert means no broadcast: the quiet round must not ring the bell
+		// with a change_id that has no durable notification behind it.
+		if !ev.alertable || !ev.notified {
 			continue
 		}
 		s.broadcast("notification_created", map[string]any{

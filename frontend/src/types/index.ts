@@ -163,6 +163,25 @@ export interface TargetBountyHistory {
   offset?: number
 }
 
+// Per-target outcome of a reset. One refused target never aborts the others,
+// so the bulk endpoint reports each result independently.
+export interface ResetTargetResult {
+  id: string
+  name?: string
+  ok: boolean
+  assets?: number
+  refreshed_programs?: number
+  reason?: string
+  message?: string
+}
+
+export interface BulkResetTargetsResponse {
+  results: ResetTargetResult[]
+  reset: number
+  failed: number
+  requested: number
+}
+
 export interface ManagedExclusion {
   program_id: string
   pattern: string
@@ -181,6 +200,10 @@ export interface Target {
   managed_exclusions?: ManagedExclusion[]
   status: string
   scan_status: string
+  // True when a deep scan, watch round or any other task is queued/running for
+  // this project. Older API responses omit it; callers must treat absence as
+  // "unknown" and fall back to scan_status rather than assuming an active task.
+  has_active_task?: boolean
   enabled_modules: string[]
   last_scan_at: string | null
   created_at: string

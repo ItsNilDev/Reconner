@@ -1,19 +1,32 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { targets as targetsApi } from '../lib/api'
 import { Button, Input, Modal, Spinner, EmptyState, Badge } from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ScanModal } from '../components/targets/ScanModal'
 import { useUIStore } from '../store/ui'
+import { useAuthStore } from '../store/auth'
 import { timeAgo, timeUntil, cn } from '../lib/utils'
 import { ws } from '../lib/websocket'
-import type { Target } from '../types'
+import { notifyNotificationsChanged } from '../lib/notifications'
+import type { BulkResetTargetsResponse, Target } from '../types'
+
+// One bulk reset request is bounded to 100 projects. Keep the UI guard in sync
+// with the backend so the canonical visible selection is never submitted short
+// or oversized.
+const RESET_SELECT_LIMIT = 100
+
+// A confirmation screen freezes the canonical visible selection when it opens.
+// Background reloads and later checkbox changes can never rewrite what was
+// confirmed or sent to the backend.
+type ResetSnapshot = { ids: string[]; names: string[]; activeNames: string[] }
 
 // filterKind remains for rendering legacy network projects. New v3 projects use
 // the supported web pipeline; old network rows stay visible for review/export.
 export default function Targets({ filterKind }: { filterKind?: 'web' | 'network' } = {}) {
   const navigate = useNavigate()
   const { addToast } = useUIStore()
+  const { user } = useAuthStore()
   const [targets, setTargets] = useState<Target[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -44,6 +57,36 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
   const [coverageOpen, setCoverageOpen] = useState(false)
   const [coverageChoice, setCoverageChoice] = useState<'deep' | 'breadth'>('breadth')
   const [coverageBusy, setCoverageBusy] = useState(false)
+  const [resetOpen, setResetOpen] = useState(false)
+  const [resetBusy, setResetBusy] = useState(false)
+  const [resetRefresh, setResetRefresh] = useState(false)
+  const [resetResults, setResetResults] = useState<BulkResetTargetsResponse | null>(null)
+  const [resetSnapshot, setResetSnapshot] = useState<ResetSnapshot | null>(null)
+  const selectButtonRef = useRef<HTMLButtonElement>(null)
+  const resultsHeadingRef = useRef<HTMLHeadingElement>(null)
+
+  // The single page-wide selection reset. Every control that drops the whole
+  // selection goes through this so mode and the selected set cannot diverge.
+  const clearSelection = useCallback(() => {
+    setSelected(new Set())
+    setSelectMode(false)
+  }, [])
+  // The banner button disappears together with the selection. Give keyboard
+  // users a stable place to land instead of dropping focus to <body>.
+  const clearSelectionFromBanner = () => {
+    clearSelection()
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => selectButtonRef.current?.focus())
+    } else {
+      selectButtonRef.current?.focus()
+    }
+  }
+  useEffect(() => {
+    if (resetResults && resultsHeadingRef.current) resultsHeadingRef.current.focus()
+  }, [resetResults])
+  // `load` runs from effects, where the state closure may be stale.
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
 
   const load = async (q = search, background = false) => {
     const seq = ++loadSeq.current
@@ -56,12 +99,10 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
       const list = await targetsApi.list(p) || []
       if (seq !== loadSeq.current) return
       setTargets(list)
-      // Drop any selected ids that no longer exist after a reload.
-      setSelected(prev => {
-        const next = new Set<string>()
-        for (const t of list) if (prev.has(t.id)) next.add(t.id)
-        return next
-      })
+      // Drop the whole selection when a reload/filter makes a selected id
+      // disappear. Hidden-but-existing ids stay selected (and are reported in
+      // the bulk banner) because only the visible set may be reset.
+      if ([...selectedRef.current].some(id => !list.some(t => t.id === id))) clearSelection()
     } catch (e) {
       if (seq === loadSeq.current) addToast('error', e instanceof Error ? e.message : 'Could not load projects')
     } finally {
@@ -69,7 +110,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
     }
   }
 
-  useEffect(() => { setSelected(new Set()); setSelectMode(false) }, [])
+  useEffect(() => { clearSelection() }, [clearSelection])
 
   // A target matches the Web view when it carries any web scope (kind 'web' or
   // 'mixed'), the Network view when it carries any network scope ('network' or
@@ -98,12 +139,57 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
     if (next.has(id)) next.delete(id); else next.add(id)
     return next
   })
+  // Clicking the only selected card unpicks it and leaves picking mode; any
+  // other card click only changes the selection.
+  const toggleSelectFromCard = (id: string) => {
+    if (selected.size === 1 && selected.has(id)) clearSelection()
+    else toggleSelect(id)
+  }
   const allSelected = coverageTargets.length > 0 && coverageTargets.every(t => selected.has(t.id))
   const toggleSelectAll = () => setSelected(allSelected ? new Set() : new Set(coverageTargets.map(t => t.id)))
   // A bulk action may only touch projects still visible under the coverage
   // filter. A hidden selection must never be submitted (B12).
   const selectedVisibleIDs = coverageTargets.filter(t => selected.has(t.id)).map(t => t.id)
   const selectedVisibleNames = coverageTargets.filter(t => selected.has(t.id)).map(t => t.name || t.domain)
+  const hiddenSelectedCount = selected.size - selectedVisibleIDs.length
+  // The canonical set is frozen here; everything below (display, guard and
+  // POST body) reads the snapshot, never the live selection.
+  const resetIds = resetSnapshot?.ids ?? []
+
+  const openReset = () => {
+    const visible = coverageTargets.filter(t => selected.has(t.id))
+    setResetSnapshot({
+      ids: visible.map(t => t.id),
+      names: visible.map(t => t.name || t.domain),
+      // has_active_task also covers queued/watch tasks on an idle-looking row.
+      // Older responses omit it, so scan_status remains the fallback.
+      activeNames: visible
+        .filter(t => t.scan_status === 'running' || t.scan_status === 'paused' || !!t.has_active_task)
+        .map(t => t.name || t.domain),
+    })
+    setResetResults(null)
+    // Forced upstream refresh is admin-only and defaults off above 20 projects.
+    setResetRefresh(user?.role === 'admin' && visible.length <= 20)
+    setResetOpen(true)
+  }
+
+  const handleBulkReset = async () => {
+    if (resetIds.length === 0 || resetIds.length > RESET_SELECT_LIMIT) return
+    setResetBusy(true)
+    try {
+      const res = await targetsApi.bulkReset(
+        resetIds,
+        user?.role === 'admin' && resetRefresh,
+      )
+      setResetResults(res)
+      addToast('success', `${res.reset} project${res.reset === 1 ? '' : 's'} reset${res.failed ? ` · ${res.failed} skipped or rejected` : ''}`)
+      // The reset deletes this project's notifications; refresh the bell badge.
+      notifyNotificationsChanged()
+      void load(search, true)
+    } catch (e) {
+      addToast('error', e instanceof Error ? e.message : 'Bulk reset failed')
+    } finally { setResetBusy(false) }
+  }
 
   const handleBulkDelete = async () => {
     if (selectedVisibleIDs.length === 0) return
@@ -112,8 +198,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
       const res = await targetsApi.bulkDelete(selectedVisibleIDs)
       addToast('success', `Deleted ${res.deleted} target${res.deleted === 1 ? '' : 's'}${res.failed ? ` · ${res.failed} failed` : ''}`)
       setBulkOpen(false)
-      setSelected(new Set())
-      setSelectMode(false)
+      clearSelection()
       load(search)
     } catch {
       addToast('error', 'Bulk delete failed')
@@ -138,8 +223,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
         addToast('info', `${refused.length} refused: ${first.reason || 'not eligible'}${refused.length > 1 ? ` (+${refused.length - 1} more)` : ''}`)
       }
       setCoverageOpen(false)
-      setSelected(new Set())
-      setSelectMode(false)
+      clearSelection()
       load(search)
     } catch (e) {
       addToast('error', e instanceof Error ? e.message : 'Could not change coverage')
@@ -319,7 +403,10 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
         </div>
         <div className="flex gap-2 flex-wrap">
           {kindTargets.length > 0 && (
-            <Button size="sm" variant="ghost" onClick={() => { setSelectMode(m => !m); setSelected(new Set()) }}>
+            <Button ref={selectButtonRef} size="sm" variant="ghost" onClick={() => {
+              if (selectMode) clearSelection()
+              else { setSelected(new Set()); setSelectMode(true) }
+            }}>
               {selectMode ? 'Done' : 'Select'}
             </Button>
           )}
@@ -347,7 +434,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
           {([['all', 'All'], ['deep', 'Deep scans'], ['breadth', 'Breadth watches']] as const).map(([value, label]) => (
             <button
               key={value}
-              onClick={() => { setCoverageFilter(value); setSelected(new Set()) }}
+              onClick={() => { setCoverageFilter(value); clearSelection() }}
               className={cn(
                 'rounded px-2 py-1 text-xs transition-colors',
                 coverageFilter === value ? 'bg-accent text-white' : 'text-text-muted hover:text-text-primary',
@@ -357,7 +444,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
             </button>
           ))}
         </div>
-        {(search || priorityFilter || statusFilter || coverageFilter !== 'all') && <button className="text-[11px] text-accent hover:text-accent-hover" onClick={() => { setSearch(''); setPriorityFilter(''); setStatusFilter(''); setCoverageFilter('all') }}>Clear filters</button>}
+        {(search || priorityFilter || statusFilter || coverageFilter !== 'all') && <button className="text-[11px] text-accent hover:text-accent-hover" onClick={() => { clearSelection(); setSearch(''); setPriorityFilter(''); setStatusFilter(''); setCoverageFilter('all') }}>Clear filters</button>}
         <label className="flex items-center gap-1.5 text-xs text-text-muted">
           Sort
           <select value={sortBy} onChange={e => setSortBy(e.target.value)}
@@ -376,8 +463,10 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
         </label>
         {selectMode && (
           <div className="flex items-center gap-3 text-xs">
-            <label className="flex items-center gap-1.5 cursor-pointer text-text-secondary select-none">
-              <input type="checkbox" checked={allSelected} onChange={toggleSelectAll} className="accent-accent w-3.5 h-3.5" />
+            <label className="flex items-center gap-1.5 p-1 cursor-pointer text-text-secondary select-none">
+              <input type="checkbox" aria-label="Select all visible projects" checked={allSelected} onChange={toggleSelectAll}
+                onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}
+                className="accent-accent w-5 h-5" />
               Select all
             </label>
             <span className="text-text-muted">{selectedVisibleIDs.length} selected</span>
@@ -394,6 +483,45 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
           </div>
         )}
       </div>
+
+      {selected.size > 0 && (
+        <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div>
+            <p className="text-xs text-text-secondary">
+              <span className="font-semibold text-text-primary">{selectedVisibleIDs.length}</span> project{selectedVisibleIDs.length === 1 ? '' : 's'} selected
+            </p>
+            {selectedVisibleIDs.length > RESET_SELECT_LIMIT && (
+              <p className="mt-1 text-xs text-severity-medium">
+                Reset allows at most {RESET_SELECT_LIMIT} projects. Deselect {selectedVisibleIDs.length - RESET_SELECT_LIMIT} to continue.
+              </p>
+            )}
+            {hiddenSelectedCount > 0 && (
+              <p className="mt-1 text-xs text-severity-medium">
+                {hiddenSelectedCount} selected project{hiddenSelectedCount === 1 ? '' : 's'} hidden by the coverage/filter are not included in Reset. Use Clear selection to drop them.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="ghost" onClick={toggleSelectAll}>
+              {allSelected ? 'Deselect visible' : 'Select visible'}
+            </Button>
+            <Button size="sm" variant="secondary" onClick={clearSelectionFromBanner}>Clear selection</Button>
+            {/* A network project can never run watch rounds, so coverage is
+                meaningless in the Network view. */}
+            {filterKind !== 'network' && (
+              <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0} onClick={() => setCoverageOpen(true)}>
+                Set coverage
+              </Button>
+            )}
+            <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0 || selectedVisibleIDs.length > RESET_SELECT_LIMIT} onClick={openReset}>
+              Reset projects
+            </Button>
+            <Button size="sm" variant="danger" disabled={selectedVisibleIDs.length === 0} onClick={() => setBulkOpen(true)}>
+              Delete selected
+            </Button>
+          </div>
+        </div>
+      )}
 
       {loading
         ? <div className="flex items-center justify-center h-48"><Spinner /></div>
@@ -416,25 +544,67 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
               {sortedTargets.map(t => (
                 <div
                   key={t.id}
+                  // Button semantics live on the card root only while the
+                  // secondary controls are hidden. In normal mode the root is
+                  // a plain container, so it never claims to be a button while
+                  // it still holds the Scan/Edit/Delete controls.
+                  {...(selectMode ? {
+                    role: 'button',
+                    tabIndex: 0,
+                    'aria-pressed': selected.has(t.id),
+                    'aria-label': `${t.name || t.domain} project card`,
+                  } : {})}
                   className={cn('card-hover p-4 cursor-pointer', selectMode && selected.has(t.id) && 'ring-1 ring-accent')}
-                  onClick={() => selectMode ? toggleSelect(t.id) : navigate(`/targets/${t.id}`)}
+                  onClick={selectMode ? () => toggleSelectFromCard(t.id) : undefined}
+                  onKeyDown={selectMode ? (e: React.KeyboardEvent<HTMLDivElement>) => {
+                    // Inner controls own their keyboard events; only a key
+                    // pressed on the card itself may toggle the selection.
+                    if (e.target !== e.currentTarget) return
+                    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                      e.preventDefault()
+                      toggleSelectFromCard(t.id)
+                    }
+                  } : undefined}
                 >
                   <div className="flex items-start justify-between gap-2 mb-3">
-                    <div className="flex items-start gap-2 min-w-0 flex-1">
-                      {selectMode && (
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      {/* Always rendered: the first checkbox click is also the
+                          entry point into whole-card selection mode. */}
+                      <label
+                        className="flex items-center p-1 shrink-0 cursor-pointer select-none"
+                        onClick={e => e.stopPropagation()}
+                        onKeyDown={e => e.stopPropagation()}
+                      >
                         <input
                           type="checkbox"
+                          aria-label={`Select ${t.name || t.domain}`}
                           checked={selected.has(t.id)}
-                          onChange={() => toggleSelect(t.id)}
+                          onChange={() => { toggleSelect(t.id); if (!selectMode) setSelectMode(true) }}
                           onClick={e => e.stopPropagation()}
-                          className="accent-accent w-3.5 h-3.5 shrink-0 mt-1.5"
+                          onKeyDown={e => e.stopPropagation()}
+                          className="accent-accent w-5 h-5"
                         />
-                      )}
-                      <ProgramLogo src={t.program_logo_url} name={t.name || t.domain} size="sm" />
+                      </label>
+                      <ProgramLogo src={t.program_logo_url} name={t.name || t.domain} size="md" />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className={cn('w-2 h-2 rounded-full shrink-0', dot[t.scan_status] || 'bg-text-muted')} />
-                          <span className="text-sm font-semibold truncate" title={t.domain}>{t.name || t.domain}</span>
+                          {/* The project name is the only in-card navigation
+                              control; the card root never navigates in normal
+                              mode. In picking mode it becomes plain text so a
+                              click toggles the whole card instead. */}
+                          {selectMode ? (
+                            <span className="text-sm font-semibold truncate" title={t.domain}>{t.name || t.domain}</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={e => { e.stopPropagation(); navigate(`/targets/${t.id}`) }}
+                              title={`Open ${t.name || t.domain}`}
+                              className="text-sm font-semibold truncate text-left hover:text-accent focus:outline-none focus:underline"
+                            >
+                              {t.name || t.domain}
+                            </button>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           {/* Coverage badge: the tier the project runs. */}
@@ -461,7 +631,10 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    {!selectMode && (
+                    <div className="flex items-center gap-1 shrink-0"
+                      onClick={e => e.stopPropagation()}
+                      onKeyDown={e => e.stopPropagation()}>
                       <Button
                         size="sm"
                         variant="primary"
@@ -488,6 +661,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                         </svg>
                       </button>
                     </div>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2 mb-3 text-center">
@@ -718,6 +892,131 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
             <Button variant="ghost" onClick={() => setBulkOpen(false)}>Cancel</Button>
             <Button variant="danger" loading={bulkDeleting} onClick={handleBulkDelete}>Delete {selectedVisibleIDs.length}</Button>
           </div>
+        </div>
+      </Modal>
+
+      {/* Reset: one confirmation screen for the whole canonical visible
+          selection, then a per-target results view. */}
+      <Modal
+        open={resetOpen}
+        onClose={() => { if (!resetBusy) { setResetOpen(false); setResetResults(null); setResetSnapshot(null) } }}
+        title="Reset Selected Projects"
+        width="lg"
+      >
+        {!resetResults ? (
+          <div className="space-y-4">
+            <p className="text-sm text-text-secondary">
+              Clear program cache, delete scan &amp; change history, drop manual out-of-scope rules, and re-import initial scope.
+            </p>
+            {!resetSnapshot && (
+              <p className="rounded-lg border border-border bg-surface-alt/40 p-3 text-[11px] text-text-secondary">
+                The selection was cleared. Close this dialog and select projects again to reset more.
+              </p>
+            )}
+            <div>
+              <p className="text-xs font-semibold text-text-primary">
+                Resetting {resetIds.length} project{resetIds.length === 1 ? '' : 's'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-text-muted">This is exactly the set sent to the backend{hiddenSelectedCount > 0 ? ' — hidden selections are excluded' : ''}.</p>
+              <div className="mt-2 max-h-[40dvh] overflow-y-auto rounded-lg border border-border divide-y divide-white/[.05]">
+                {(resetSnapshot?.names ?? []).map((name, idx) => (
+                  <div key={resetIds[idx]} className="px-3 py-2 text-[11px] text-text-secondary">{name}</div>
+                ))}
+                {resetIds.length === 0 && <p className="p-4 text-center text-xs text-text-muted">No visible projects are selected.</p>}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+              <div className="rounded-lg border border-border bg-surface-alt/40 p-3 space-y-1">
+                <p className="font-semibold text-severity-medium">Cleared</p>
+                <p className="text-text-secondary">Program cache; subdomains, alive hosts, HTTP services, JS/CSS, parameters, directories, findings, candidates and evidence; OOB / blind-XSS probes, screenshots, tasks &amp; logs; watch, monitor and change history; notifications; manual out-of-scope rules; per-target program history and reject memory; derived login-verification status.</p>
+              </div>
+              <div className="rounded-lg border border-border bg-surface-alt/40 p-3 space-y-1">
+                <p className="font-semibold text-severity-low">Re-populated / kept</p>
+                <p className="text-text-secondary">A fresh baseline of initial-import assets and the linked program&apos;s deny rules. Notes and project settings are preserved. Stored login profiles are kept, but their usage logs and derived verification status are cleared.</p>
+              </div>
+            </div>
+            <div className="rounded-lg border border-border bg-surface-alt/40 p-3 text-[11px] text-text-secondary space-y-1">
+              <p>Previously rejected upstream additions will reappear as new events — reject memory is intentionally cleared.</p>
+              <p>Pending scans are cancelled and removed before the reset; they do not block it. Running or paused scans are rejected.</p>
+            </div>
+            {(resetSnapshot?.activeNames.length ?? 0) > 0 && (
+              <div className="rounded-lg border border-severity-medium/30 bg-severity-medium/5 p-3 text-[11px] text-text-secondary">
+                <p className="font-semibold text-severity-medium">Active scans must be stopped first</p>
+                <p className="mt-0.5">These selected projects have a running or paused task and will be rejected unless stopped:</p>
+                <ul className="mt-1 list-inside list-disc">{(resetSnapshot?.activeNames ?? []).map(name => <li key={name} className="truncate">{name}</li>)}</ul>
+              </div>
+            )}
+            <div className="rounded-lg border border-accent/20 bg-accent/[.06] p-3 text-[11px] text-text-secondary">
+              The first automatic scan/watch round after reset records results but stays silent — no in-app or Telegram notifications. Normal behavior resumes afterwards. Starting a scan manually first is a normal scan and ends the quiet period.
+            </div>
+            {user?.role === 'admin' && (
+              <label className="flex items-start gap-2 cursor-pointer text-xs text-text-secondary">
+                <input
+                  type="checkbox"
+                  aria-label="Refresh upstream bounty program cache before re-populating"
+                  checked={resetRefresh}
+                  onChange={e => setResetRefresh(e.target.checked)}
+                  className="mt-0.5 accent-accent"
+                />
+                <span>
+                  Refresh upstream bounty program cache before re-populating
+                  <span className="mt-0.5 block text-[11px] text-text-muted">A forced global refresh can change the shared catalog and other projects. Those side effects are not rolled back if a target reset later fails.</span>
+                </span>
+              </label>
+            )}
+            {resetIds.length > 20 && (
+              <p className="rounded-lg border border-border bg-surface-alt/40 p-3 text-[11px] text-text-secondary">
+                Forced refresh is off by default for more than 20 projects to avoid many provider calls. {user?.role === 'admin' ? 'Admins can re-enable it above.' : 'Only an admin can enable it.'}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2" aria-live="polite">
+            <h3 ref={resultsHeadingRef} tabIndex={-1} aria-live="polite" className="text-sm font-semibold text-text-primary focus:outline-none">Reset results</h3>
+            <div className="flex items-center gap-3 text-xs">
+              <span className="text-severity-low">{resetResults.reset} reset</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-text-muted">{resetResults.failed} skipped or rejected</span>
+            </div>
+            <div className="max-h-[40dvh] overflow-y-auto rounded-lg border border-border divide-y divide-white/[.05]">
+              {resetResults.results.map(r => (
+                <div key={r.id} className="flex items-center gap-2 px-3 py-2 text-[11px]">
+                  <span className={cn('shrink-0', r.ok ? 'text-severity-low' : 'text-severity-medium')}>{r.ok ? '✓' : '—'}</span>
+                  <span className="min-w-0 flex-1 truncate text-text-primary" title={r.name || r.id}>{r.name || r.id}</span>
+                  <span className="max-w-[45%] truncate text-text-muted" title={r.message || r.reason}>
+                    {r.ok
+                      ? `${r.assets ?? 0} asset(s)${r.refreshed_programs ? ` · ${r.refreshed_programs} program(s) refreshed` : ''}`
+                      : (r.message || r.reason || 'failed')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="flex justify-end gap-2 pt-4">
+          {resetResults ? (
+            <>
+              {/* Back clears the selection so a second click on Reset cannot
+                  reset the same projects again by accident. */}
+              <Button variant="secondary" disabled={resetBusy} onClick={() => {
+                setResetResults(null)
+                setResetSnapshot(null)
+                clearSelection()
+              }}>Back</Button>
+              <Button onClick={() => { setResetOpen(false); setResetResults(null); setResetSnapshot(null); clearSelection() }}>Done</Button>
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" disabled={resetBusy} onClick={() => setResetOpen(false)}>Cancel</Button>
+              <Button
+                loading={resetBusy}
+                disabled={resetIds.length === 0 || resetIds.length > RESET_SELECT_LIMIT}
+                onClick={handleBulkReset}
+              >
+                Reset {resetIds.length} project{resetIds.length === 1 ? '' : 's'}
+              </Button>
+            </>
+          )}
         </div>
       </Modal>
 

@@ -49,6 +49,8 @@ type observedChange struct {
 	OldStatus  int
 	NewStatus  int
 	Metadata   string
+	// Notified is false when a post-reset quiet round suppressed the bell row.
+	Notified bool
 }
 
 func nullableString(v string) any {
@@ -449,6 +451,9 @@ func (s *HTTPScanner) recordObservationWithEffectiveStatus(ctx context.Context, 
 		changes, effectiveStatus, effectiveTitle = compareObservation(serviceURL, baseline, obs)
 	}
 
+	// Checked once inside the transaction: the change rows are always written,
+	// but a reset target's first observation does not produce bell entries.
+	quiet := NotificationsQuiet(ctx, tx, obs.TargetID)
 	var events []observedChange
 	for _, c := range changes {
 		c.ID = uuid.NewString()
@@ -470,7 +475,7 @@ func (s *HTTPScanner) recordObservationWithEffectiveStatus(ctx context.Context, 
 		if err != nil {
 			return 0, fmt.Errorf("write %s event: %w", c.ChangeType, err)
 		}
-		if c.ChangeType == "status_change" {
+		if c.ChangeType == "status_change" && !quiet {
 			title := notificationTitle(c.ChangeType)
 			body := serviceURL
 			if c.NewValue != "" {
@@ -484,6 +489,7 @@ func (s *HTTPScanner) recordObservationWithEffectiveStatus(ctx context.Context, 
 				c.Severity, c.Metadata, c.ID, c.OldValue, c.NewValue); err != nil {
 				return 0, fmt.Errorf("write %s bell entry: %w", c.ChangeType, err)
 			}
+			c.Notified = true
 		}
 		events = append(events, c)
 	}
@@ -522,7 +528,7 @@ func (s *HTTPScanner) recordObservationWithEffectiveStatus(ctx context.Context, 
 		s.broadcast("changes_written", map[string]any{"target_id": obs.TargetID, "count": len(events)})
 	}
 	for _, c := range events {
-		if s.broadcast == nil || c.ChangeType != "status_change" {
+		if s.broadcast == nil || c.ChangeType != "status_change" || !c.Notified {
 			continue
 		}
 		s.broadcast("notification_created", map[string]any{

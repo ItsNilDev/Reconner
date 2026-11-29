@@ -1,11 +1,13 @@
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"hash/fnv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/recon-platform/internal/scanner"
 )
 
 // watchScanType tags the breadth tier: the cheap, chained "watch round" that
@@ -386,7 +388,7 @@ func resumeTypeTag(originalType string) string {
 
 // insertNotification writes an in-app notification row for a target.
 func (s *Scheduler) insertNotification(targetID, typ, title, body, severity string) {
-	if targetID == "" {
+	if targetID == "" || scanner.NotificationsQuiet(context.Background(), s.db, targetID) {
 		return
 	}
 	if _, err := s.db.Exec(`INSERT INTO notifications(id,target_id,type,title,body,url,severity,is_read)

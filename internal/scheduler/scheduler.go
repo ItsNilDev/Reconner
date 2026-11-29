@@ -282,6 +282,14 @@ type Scheduler struct {
 	// taskTypes mirrors running with the task type, so admission can count the
 	// deep lane and the watch lane separately.
 	taskTypes map[string]string
+	// resetting reserves a target while a destructive reset is in progress.
+	// It is checked together with running/taskTargets under mu so a scan queued
+	// during the upstream program refresh cannot start against a wiped target.
+	resetting map[string]bool
+	// cancelRequested marks task ids whose in-memory admission must be refused
+	// even when a consumer pulled the id from the queue before the DB row was
+	// cancelled by a reset. Checked under mu next to the reset reservation.
+	cancelRequested map[string]bool
 	// throttleLog dedupes the severe-pressure cooldown warning so a loaded box
 	// logs it once, not every 2s drain tick.
 	throttleLog atomic.Bool
@@ -311,21 +319,23 @@ func New(db *database.DB, hub *websocket.Hub, cfg *config.Config, log *logger.Lo
 	exec := tools.NewExecutor(cfg, log)
 
 	s := &Scheduler{
-		db:          db,
-		hub:         hub,
-		cfg:         cfg,
-		logger:      log,
-		executor:    exec,
-		queue:       make(chan string, 100),
-		cancelMap:   make(map[string]context.CancelFunc),
-		skipCancel:  make(map[string]context.CancelFunc),
-		skipReq:     make(map[string]bool),
-		running:     make(map[string]bool),
-		taskTargets: make(map[string]string),
-		taskTypes:   make(map[string]string),
-		stopCh:      make(chan struct{}),
-		watchNudge:  make(chan struct{}, 1),
-		paused:      make(map[string]bool),
+		db:              db,
+		hub:             hub,
+		cfg:             cfg,
+		logger:          log,
+		executor:        exec,
+		queue:           make(chan string, 100),
+		cancelMap:       make(map[string]context.CancelFunc),
+		skipCancel:      make(map[string]context.CancelFunc),
+		skipReq:         make(map[string]bool),
+		running:         make(map[string]bool),
+		taskTargets:     make(map[string]string),
+		taskTypes:       make(map[string]string),
+		resetting:       make(map[string]bool),
+		cancelRequested: make(map[string]bool),
+		stopCh:          make(chan struct{}),
+		watchNudge:      make(chan struct{}, 1),
+		paused:          make(map[string]bool),
 	}
 
 	// Wrapped broadcast: fan out to websocket clients AND route high-signal
@@ -396,11 +406,234 @@ func New(db *database.DB, hub *websocket.Hub, cfg *config.Config, log *logger.Lo
 // manual sync and scheduled sync share the same lock and cannot overlap.
 func (s *Scheduler) BountyCatalog() *bounty.Service { return s.bountyCatalog }
 
+// ErrTargetResetInProgress is returned when task admission is refused because
+// the target is inside a reset reservation. Callers (notably the reset handler)
+// can map it to the "reset_in_progress" outcome.
+var ErrTargetResetInProgress = errors.New("target reset in progress")
+
+// hasActiveTaskLocked is the lock-held half of HasActiveTask. It never touches
+// the database: running/taskTargets are the authoritative in-memory admission
+// state and are always updated together under mu.
+func (s *Scheduler) hasActiveTaskLocked(targetID string) bool {
+	if targetID == "" {
+		return false
+	}
+	for id := range s.running {
+		if s.taskTargets[id] == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+// HasActiveTask reports whether a task for targetID is admitted and running in
+// this process. Used by the reset pre-flight so an active scan rejects a reset.
+func (s *Scheduler) HasActiveTask(targetID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hasActiveTaskLocked(targetID)
+}
+
+// BeginTargetReset atomically reserves a target for a destructive reset. It
+// refuses when a task is already running or another reset holds the reservation.
+// The reason is "" on success, "reset_in_progress" for an existing reservation
+// and "scan_active" when an admitted task is running, so callers can report the
+// right outcome without a second (racy) in-memory or database probe. The caller
+// MUST pair a successful call with EndTargetReset (ideally deferred).
+func (s *Scheduler) BeginTargetReset(targetID string) (bool, string) {
+	if targetID == "" {
+		return false, "scan_active"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Report an active scan first: that is the caller's actionable outcome, and
+	// it stays correct even if a reservation was taken while a task appeared.
+	if s.hasActiveTaskLocked(targetID) {
+		return false, "scan_active"
+	}
+	if s.resetting[targetID] {
+		return false, "reset_in_progress"
+	}
+	if s.resetting == nil {
+		s.resetting = make(map[string]bool)
+	}
+	s.resetting[targetID] = true
+	return true, ""
+}
+
+// EndTargetReset releases the reservation made by BeginTargetReset. Idempotent.
+func (s *Scheduler) EndTargetReset(targetID string) {
+	s.mu.Lock()
+	delete(s.resetting, targetID)
+	s.mu.Unlock()
+}
+
+// CancelQueuedTasksForTarget removes a target's queued work from BOTH the
+// in-memory queue and the database before a reset wipes the task rows. A task
+// left in s.queue would otherwise be picked up by tryStartTask and run against
+// the freshly reset target. The reset handler calls this while the target is
+// reserved; automatic watch terminal rules are deliberately not applied here
+// because the reset itself reschedules watch_next_run.
+func (s *Scheduler) CancelQueuedTasksForTarget(targetID string) error {
+	if targetID == "" {
+		return nil
+	}
+	// Read the queued ids BEFORE taking mu: no database call may happen while
+	// the scheduler lock is held.
+	rows, err := s.db.Query(`SELECT id FROM tasks WHERE target_id=? AND status IN ('pending','interrupted')`, targetID)
+	if err != nil {
+		return err
+	}
+	ids := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids[id] = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	// Block admission of these ids under the lock, then do ALL database and
+	// channel work outside it. processQueue consumes s.queue without holding mu
+	// and then blocks on mu in tryStartTask, so a blocking channel receive under
+	// mu would deadlock when a consumer has already taken the last queued item.
+	var cancels []context.CancelFunc
+	s.mu.Lock()
+	if s.cancelRequested == nil {
+		s.cancelRequested = make(map[string]bool)
+	}
+	// An admitted task with a queued DB row must have its slot freed too.
+	for id := range ids {
+		s.cancelRequested[id] = true
+		if cancel, ok := s.cancelMap[id]; ok {
+			cancels = append(cancels, cancel)
+		}
+		delete(s.cancelMap, id)
+		delete(s.running, id)
+		delete(s.taskTargets, id)
+		delete(s.taskTypes, id)
+	}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	// Mark the rows cancelled before draining the channel: any id a consumer
+	// already pulled is rejected by its pending-status check as well as by the
+	// in-memory cancelRequested map.
+	for id := range ids {
+		if _, err := s.db.Exec(`UPDATE tasks SET status='cancelled', finished_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+			WHERE id=? AND status IN ('pending','interrupted')`, id); err != nil {
+			return err
+		}
+		s.finishUnresolvedTaskPhases(id, "cancelled", "task cancelled by target reset")
+		if s.hub != nil {
+			s.hub.Broadcast("task_cancelled", map[string]string{"task_id": id, "target_id": targetID})
+		}
+	}
+	s.dropQueuedTaskIDs(ids)
+	return nil
+}
+
+// dropQueuedTaskIDs removes cancelled task ids from the in-memory queue. Every
+// channel operation is non-blocking: producers enqueue without the scheduler
+// lock and processQueue consumes without it, so neither a receive nor a send
+// may wait here. A non-cancelled task that does not fit back into the queue
+// stays pending in the database and is retried by drainPendingTasks.
+func (s *Scheduler) dropQueuedTaskIDs(ids map[string]bool) {
+	kept := make([]string, 0, len(s.queue))
+drain:
+	// len(s.queue) is only a hint; it can shrink or grow concurrently.
+	for n := len(s.queue); n > 0; n-- {
+		select {
+		case id := <-s.queue:
+			if !ids[id] {
+				kept = append(kept, id)
+			}
+		default:
+			break drain
+		}
+	}
+	for _, id := range kept {
+		select {
+		case s.queue <- id:
+		default:
+		}
+	}
+}
+
+// isAutomaticTaskType reports whether a task belongs to the post-reset
+// automatic chain. Manual scans are excluded: they consume the quiet state.
+func isAutomaticTaskType(taskType string) bool {
+	switch taskType {
+	case watchScanType, monitorWatchType, monitorEscalationType:
+		return true
+	default:
+		return false
+	}
+}
+
+// clearTargetQuiet ends the post-reset quiet window. The 24h TTL is the
+// fallback for targets that never run an automatic round at all.
+func (s *Scheduler) clearTargetQuiet(targetID string) {
+	if targetID == "" {
+		return
+	}
+	_, _ = s.db.Exec(`UPDATE targets SET quiet_until_first_run=0, quiet_set_at=NULL WHERE id=?`, targetID)
+	// The flag changed on disk; a cached "quiet" must not outlive the write.
+	scanner.InvalidateQuietCache(targetID)
+	bounty.InvalidateQuietCache(targetID)
+}
+
+// clearQuietIfAutomaticChainDone keeps the quiet flag alive until EVERY member
+// of the automatic chain is terminal. In particular a monitor_watch that queued
+// a monitor_escalation must not reveal notifications before that escalation
+// finishes. A blocked task is counted as active, so interrupted work keeps the
+// quiet state until it completes or resumes.
+func (s *Scheduler) clearQuietIfAutomaticChainDone(targetID string) {
+	if targetID == "" {
+		return
+	}
+	var active int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE target_id=? AND COALESCE(type,'') IN (?,?,?)
+		AND status IN ('pending','running','paused','interrupted')`,
+		targetID, watchScanType, monitorWatchType, monitorEscalationType).Scan(&active)
+	if err != nil || active > 0 {
+		return
+	}
+	s.clearTargetQuiet(targetID)
+}
+
 // broadcastAndScore forwards every event to the websocket hub and, for new
 // vuln findings, pushes a Telegram alert after confirming that the event maps to
 // a surfaced finding. Per-chat preferences own alert volume; the scheduler must
 // not silently hide a valid low/medium finding from Telegram.
 func (s *Scheduler) broadcastAndScore(event string, data any) {
+	quiet := false
+	if event == "notification_created" || event == "new_vuln_finding" {
+		targetID := ""
+		if m, ok := data.(map[string]any); ok {
+			targetID, _ = m["target_id"].(string)
+		}
+		quiet = targetID != "" && scanner.NotificationsQuiet(context.Background(), s.db, targetID)
+	}
+	if quiet {
+		// A finding is a scan RESULT, not a notification: the live UI feed must
+		// still paint it during a reset's quiet round. Suppress only the durable
+		// bell row, the notification_created fan-out and the Telegram enqueue.
+		if event == "new_vuln_finding" && s.hub != nil {
+			s.hub.Broadcast(event, data)
+		}
+		return
+	}
 	if event != "new_vuln_finding" {
 		if s.hub != nil {
 			s.hub.Broadcast(event, data)
@@ -978,6 +1211,12 @@ func (s *Scheduler) createTaskWithOptions(targetID string, modules []string, pri
 		s.mu.RUnlock()
 		return nil, fmt.Errorf("scheduler is stopping")
 	}
+	// A reset reservation is authoritative under the lock. No DB call is made
+	// while holding it (see the plan's no-DB-under-lock rule).
+	if s.resetting[targetID] {
+		s.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s", ErrTargetResetInProgress, targetID)
+	}
 	defer s.mu.RUnlock()
 	var err error
 	modules, err = normalizeRequestedModules(modules)
@@ -1224,6 +1463,16 @@ func (s *Scheduler) CancelTask(taskID string) error {
 	}
 	if targetID != "" {
 		s.refreshTargetScanStatus(targetID, "idle", false)
+		// A cancelled automatic task ends its chain; a reset reservation must
+		// NOT be consumed by cancellation (the reset sets a fresh quiet window).
+		if isAutomaticTaskType(taskType) {
+			s.mu.RLock()
+			resetting := s.resetting[targetID]
+			s.mu.RUnlock()
+			if !resetting {
+				s.clearQuietIfAutomaticChainDone(targetID)
+			}
+		}
 	}
 	return nil
 }
@@ -1670,7 +1919,14 @@ func (s *Scheduler) tryStartTask(taskID string) {
 	// watch caps all come from the same sample. The configured values are honored
 	// inside a visible hardware envelope; pressure only brakes that envelope.
 	s.mu.Lock()
-	if s.stopping || s.running[taskID] {
+	if s.stopping || s.running[taskID] || s.cancelRequested[taskID] {
+		s.mu.Unlock()
+		return
+	}
+	// Re-check the in-memory reset reservation under the lock AFTER the status
+	// read above. A reset may have been reserved while this task was queued; the
+	// reservation is authoritative because no DB query is allowed under mu.
+	if s.resetting[targetID] {
 		s.mu.Unlock()
 		return
 	}
@@ -1966,11 +2222,15 @@ func (s *Scheduler) finalizeBlockedTask(taskID, targetID, reason, finalStatus st
 	if s.notifier != nil && finalStatus != InterruptedStatus {
 		s.notifyScanDone(taskID, targetID, domain, taskType, finalStatus, startedAt)
 	}
-	if taskType == monitorWatchType && finalStatus == "failed" {
+	if taskType == monitorWatchType && finalStatus == "failed" &&
+		!scanner.NotificationsQuiet(context.Background(), s.db, targetID) {
 		_, _ = s.db.Exec(`INSERT INTO notifications(id,target_id,type,title,body,url,severity,is_read)
 			VALUES(?,?,'monitor_failed','Monitoring pass failed',?,?,'medium',0)`,
 			uuid.NewString(), targetID, reason, "/targets/"+targetID)
 		s.hub.Broadcast("notification_created", map[string]any{"target_id": targetID, "type": "monitor_failed", "severity": "medium"})
+	}
+	if isAutomaticTaskType(taskType) && finalStatus != InterruptedStatus {
+		s.clearQuietIfAutomaticChainDone(targetID)
 	}
 	s.logger.Error("Task stopped before I/O", "task_id", taskID, "status", finalStatus, "reason", reason)
 }
@@ -2398,6 +2658,13 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 	}
 	if !started {
 		return
+	}
+
+	// A manually started scan is normal and consumes the reset quiet state; it
+	// must ring the bell and reach Telegram. Automatic chain members stay quiet
+	// until the WHOLE chain terminates (see the terminal hook below).
+	if !isAutomaticTaskType(taskType) {
+		s.clearTargetQuiet(targetID)
 	}
 
 	_, _ = s.db.Exec(`
@@ -2902,7 +3169,8 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 		// completion and outbox insertion.
 		s.notifyScanDone(taskID, targetID, targetDisplayOrDomain(target), taskType, finalStatus, startedAt)
 	}
-	if taskType == monitorWatchType && finalStatus == "failed" {
+	if taskType == monitorWatchType && finalStatus == "failed" &&
+		!scanner.NotificationsQuiet(context.Background(), s.db, targetID) {
 		// Persist a durable warning, but let due scheduling retry after its short
 		// failure backoff instead of pretending the watch succeeded.
 		_, _ = s.db.Exec(`INSERT INTO notifications(id,target_id,type,title,body,url,severity,is_read)
@@ -2919,6 +3187,11 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 	// a distinct type so it can't recurse.
 	if taskType == monitorWatchType && finalStatus == "finished" {
 		s.escalateIfChanged(targetID, target.Domain, knownSubdomains, startedAt)
+	}
+	// Only now — after a possible escalation was queued — may the quiet window
+	// close. A monitor_watch with a pending escalation must stay silent.
+	if isAutomaticTaskType(taskType) && finalStatus != InterruptedStatus {
+		s.clearQuietIfAutomaticChainDone(targetID)
 	}
 }
 
@@ -4197,10 +4470,12 @@ func (s *Scheduler) checkTargetFullyBlocked(targetID, taskID, domain string, log
 	}
 	msg := fmt.Sprintf("Scan auto-paused: all %d known host(s) of %s have gone unreachable (the source IP may be blocked). Resume once access is restored — nothing was lost.", len(list), domain)
 	logFn("warn", "scheduler", msg)
-	_, _ = s.db.Exec(`INSERT INTO notifications(id,target_id,type,title,body,url,severity,is_read)
-		VALUES(?,?,'scan_auto_paused','Scan auto-paused — target unreachable',?,?,'high',0)`,
-		uuid.NewString(), targetID, msg, "/targets/"+targetID)
-	s.hub.Broadcast("notification_created", map[string]any{"target_id": targetID, "type": "scan_auto_paused", "severity": "high"})
+	if !scanner.NotificationsQuiet(context.Background(), s.db, targetID) {
+		_, _ = s.db.Exec(`INSERT INTO notifications(id,target_id,type,title,body,url,severity,is_read)
+			VALUES(?,?,'scan_auto_paused','Scan auto-paused — target unreachable',?,?,'high',0)`,
+			uuid.NewString(), targetID, msg, "/targets/"+targetID)
+		s.hub.Broadcast("notification_created", map[string]any{"target_id": targetID, "type": "scan_auto_paused", "severity": "high"})
+	}
 	s.hub.Broadcast("task_paused", map[string]string{"task_id": taskID, "target_id": targetID})
 }
 

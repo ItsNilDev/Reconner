@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/recon-platform/internal/scanner"
 	"github.com/recon-platform/internal/secret"
 )
 
@@ -167,18 +168,22 @@ const (
 // long-polling management bot. Long polling keeps self-hosted installations
 // usable behind NAT; no public webhook URL is required.
 type TelegramBot struct {
-	h              *Handler
-	client         *http.Client
-	apiBase        string
-	wake           chan struct{}
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
-	start          sync.Once
-	stop           sync.Once
-	offset         atomic.Int64
-	config         atomic.Uint64 // changes invalidate in-flight long polls from an old token
-	scans          sync.Map      // task id -> scan start time; keeps phase finding sweeps lossless
-	coalesceWindow time.Duration
+	h       *Handler
+	client  *http.Client
+	apiBase string
+	wake    chan struct{}
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	start   sync.Once
+	stop    sync.Once
+	offset  atomic.Int64
+	config  atomic.Uint64 // changes invalidate in-flight long polls from an old token
+	scans   sync.Map      // task id -> scan start time; keeps phase finding sweeps lossless
+	// quietSuppressed remembers rows silenced by a reset even if the database
+	// write marking them sent fails. Without this, a DB error could leave the
+	// row pending and redeliver it when the quiet window expires.
+	quietSuppressed sync.Map // outbox id -> struct{}
+	coalesceWindow  time.Duration
 }
 
 func NewTelegramBot(h *Handler) *TelegramBot {
@@ -708,8 +713,15 @@ func (b *TelegramBot) drainOutbox(ctx context.Context) {
 	rows.Close()
 
 	seenBatches := make(map[string]bool)
+	quietCache := make(map[string]bool)
 	for _, v := range items {
+		if _, silenced := b.quietSuppressed.Load(v.id); silenced {
+			continue
+		}
 		if v.batchKey == "" {
+			if len(b.dropQuietOutboxRows(ctx, []tgOutboxRow{v}, quietCache)) == 0 {
+				continue
+			}
 			keyboard := decodeInlineKeyboard(v.keyboard)
 			sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			sendErr := b.sendMessage(sendCtx, token, v.chatID, v.message, keyboard)
@@ -732,6 +744,19 @@ func (b *TelegramBot) drainOutbox(ctx context.Context) {
 		if err != nil {
 			b.logDBError("telegram load pending batch", err)
 			continue
+		}
+		// Re-check quiet at delivery time and drop rows whose target was reset
+		// after they were queued. Marking them sent (rather than leaving them
+		// pending) avoids a flood of suppressed alerts once quiet expires.
+		batchRows = b.dropQuietOutboxRows(ctx, batchRows, quietCache)
+		if len(batchRows) > 0 {
+			kept := batchRows[:0]
+			for _, r := range batchRows {
+				if _, silenced := b.quietSuppressed.Load(r.id); !silenced {
+					kept = append(kept, r)
+				}
+			}
+			batchRows = kept
 		}
 		if len(batchRows) == 0 {
 			continue
@@ -790,6 +815,44 @@ func (b *TelegramBot) drainOutbox(ctx context.Context) {
 			b.markOutboxFailed(ctx, failedIDs, minAttempts, sendErr, token)
 		}
 	}
+}
+
+// dropQuietOutboxRows drops queued Telegram rows for targets inside the
+// post-reset quiet window and marks them sent with an explicit reason. cache
+// bounds the number of suppression lookups per outbox drain.
+func (b *TelegramBot) dropQuietOutboxRows(ctx context.Context, rows []tgOutboxRow, cache map[string]bool) []tgOutboxRow {
+	kept := rows[:0]
+	for _, r := range rows {
+		if r.targetID != "" {
+			quiet, ok := cache[r.targetID]
+			if !ok {
+				quiet = scanner.NotificationsQuiet(ctx, b.h.db, r.targetID)
+				cache[r.targetID] = quiet
+			}
+			if quiet {
+				// Remember the decision in-process first: even if every DB
+				// statement below fails, this row must never be redelivered
+				// after quiet expires or after RetryFailed resets it.
+				b.quietSuppressed.Store(r.id, struct{}{})
+				if _, err := b.h.db.ExecContext(ctx, `UPDATE telegram_outbox
+					SET status='sent', sent_at=CURRENT_TIMESTAMP, last_error='suppressed by reset quiet window'
+					WHERE id=?`, r.id); err != nil {
+					b.logDBError("telegram quiet suppression", err)
+					// Best effort: a minimal UPDATE may succeed where the
+					// full statement failed; otherwise delete the row entirely.
+					if _, retryErr := b.h.db.ExecContext(ctx, `UPDATE telegram_outbox SET status='sent' WHERE id=?`, r.id); retryErr != nil {
+						b.logDBError("telegram quiet suppression retry", retryErr)
+						if _, delErr := b.h.db.ExecContext(ctx, `DELETE FROM telegram_outbox WHERE id=?`, r.id); delErr != nil {
+							b.logDBError("telegram quiet suppression delete", delErr)
+						}
+					}
+				}
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	return kept
 }
 
 func (b *TelegramBot) loadPendingBatch(ctx context.Context, chatEntryID, batchKey string) ([]tgOutboxRow, error) {
@@ -871,7 +934,7 @@ func telegramCategoryPreference(category string) string {
 		// Watch-tier categories. They map to their own per-chat switches, so the
 		// deep alerts and the breadth alerts never mix in one channel.
 		"watch_scan_started": "notify_watch_scan_started", "watch_scan_finished": "notify_watch_scan_finished",
-		"new_host": "notify_new_host",
+		"new_host":    "notify_new_host",
 		"http_status": "notify_http_status", "program_scope": "notify_program_scope",
 	}[category]
 }
@@ -886,14 +949,24 @@ func (b *TelegramBot) findingCoalesceDelay() time.Duration {
 	return b.coalesceWindow
 }
 
-func (b *TelegramBot) enqueue(category, eventKey, text string, keyboard *tgInlineKeyboard) {
-	b.enqueueBatched(category, eventKey, "", "", text, nil, keyboard, 0)
+// enqueue is the unbatched form of enqueueBatched. targetID is passed through
+// so the post-reset quiet check also covers scan start/finish and watch rounds.
+// The bool reports whether Telegram work now exists for this event, so callers
+// that set one-shot markers can defer them while quiet is active.
+func (b *TelegramBot) enqueue(category, eventKey, targetID, text string, keyboard *tgInlineKeyboard) bool {
+	return b.enqueueBatched(category, eventKey, "", targetID, text, nil, keyboard, 0)
 }
 
-func (b *TelegramBot) enqueueBatched(category, eventKey, batchKey, targetID, fallbackMsg string, item any, keyboard *tgInlineKeyboard, delay time.Duration) {
+func (b *TelegramBot) enqueueBatched(category, eventKey, batchKey, targetID, fallbackMsg string, item any, keyboard *tgInlineKeyboard, delay time.Duration) bool {
+	// A reset target's first automatic round must not enqueue Telegram work at
+	// all. The send-time guard below also drops any rows queued just before the
+	// quiet window was set.
+	if targetID != "" && scanner.NotificationsQuiet(context.Background(), b.h.db, targetID) {
+		return false
+	}
 	preference := telegramCategoryPreference(category)
 	if preference == "" {
-		return
+		return false
 	}
 	keyboardJSON := ""
 	if keyboard != nil {
@@ -907,6 +980,7 @@ func (b *TelegramBot) enqueueBatched(category, eventKey, batchKey, targetID, fal
 			itemJSON = string(raw)
 		}
 	}
+	var res sql.Result
 	var err error
 	if delay > 0 {
 		secs := int(delay / time.Second)
@@ -917,19 +991,31 @@ func (b *TelegramBot) enqueueBatched(category, eventKey, batchKey, targetID, fal
 			SELECT lower(hex(randomblob(16))),id,?,?,?,?,?,?,?,datetime('now', ?) FROM telegram_chats
 			WHERE enabled=1 AND ` + preference + `=1
 			  AND EXISTS (SELECT 1 FROM telegram_config WHERE id=1 AND enabled=1 AND encrypted_bot_token<>'')`
-		_, err = b.h.db.Exec(query, eventKey, category, fallbackMsg, keyboardJSON, batchKey, targetID, itemJSON, "+"+strconv.Itoa(secs)+" seconds")
+		res, err = b.h.db.Exec(query, eventKey, category, fallbackMsg, keyboardJSON, batchKey, targetID, itemJSON, "+"+strconv.Itoa(secs)+" seconds")
 	} else {
 		query := `INSERT OR IGNORE INTO telegram_outbox(id,chat_entry_id,event_key,category,message,keyboard_json,batch_key,target_id,item_json,next_attempt_at)
 			SELECT lower(hex(randomblob(16))),id,?,?,?,?,?,?,?,CURRENT_TIMESTAMP FROM telegram_chats
 			WHERE enabled=1 AND ` + preference + `=1
 			  AND EXISTS (SELECT 1 FROM telegram_config WHERE id=1 AND enabled=1 AND encrypted_bot_token<>'')`
-		_, err = b.h.db.Exec(query, eventKey, category, fallbackMsg, keyboardJSON, batchKey, targetID, itemJSON)
+		res, err = b.h.db.Exec(query, eventKey, category, fallbackMsg, keyboardJSON, batchKey, targetID, itemJSON)
 	}
 	if err != nil {
 		b.logDBError("telegram enqueue outbox", err)
-		return
+		return false
 	}
 	b.Wake()
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		return true
+	}
+	// INSERT OR IGNORE may have matched an existing row for this event key: the
+	// notification is already accounted for, so treat it as enqueued. If no
+	// row exists (all chats muted/disabled), report false so a caller's marker
+	// can be retried after quiet clears.
+	var existing int
+	if err := b.h.db.QueryRow(`SELECT 1 FROM telegram_outbox WHERE event_key=? LIMIT 1`, eventKey).Scan(&existing); err == nil {
+		return true
+	}
+	return false
 }
 
 type tgPackedMessage struct {
@@ -1307,13 +1393,13 @@ func formatFindingBatch(label string, items []tgFindingItem, itemRowIDs [][]stri
 func (b *TelegramBot) NotifyScanStarted(taskID, targetID, domain string) {
 	b.scans.Store(taskID, time.Now())
 	text := "Scan started\nTarget: " + b.targetLabel(context.Background(), targetID, domain) + "\nTask: " + shortBotID(taskID)
-	b.enqueue("scan_started", "scan:start:"+taskID, text, b.scanKeyboard(targetID))
+	b.enqueue("scan_started", "scan:start:"+taskID, targetID, text, b.scanKeyboard(targetID))
 }
 
 func (b *TelegramBot) NotifyPhaseFinished(taskID, targetID, domain, phase, status string, duration time.Duration, progress, total int) {
 	text := fmt.Sprintf("Scan phase %s\nTarget: %s\nPhase: %s\nProgress: %d/%d\nDuration: %s",
 		strings.ReplaceAll(status, "_", " "), b.targetLabel(context.Background(), targetID, domain), phase, progress, total, shortDuration(duration))
-	b.enqueue("phase_finished", "scan:phase:"+taskID+":"+phase+":"+status, text, b.scanKeyboard(targetID))
+	b.enqueue("phase_finished", "scan:phase:"+taskID+":"+phase+":"+status, targetID, text, b.scanKeyboard(targetID))
 	b.enqueueValidFindingsSince(targetID, b.findingSweepStart(taskID, duration))
 }
 
@@ -1321,7 +1407,7 @@ func (b *TelegramBot) NotifyScanFinished(taskID, targetID, domain, status string
 	text := fmt.Sprintf("Scan %s\nTarget: %s\nDuration: %s\nSubdomains: %d · Alive: %d\nVerified findings: %d\nNative: %d · Nuclei: %d · Backups: %d · Redirects: %d · JS: %d",
 		status, b.targetLabel(context.Background(), targetID, domain), shortDuration(duration), stats["subdomains"], stats["alive"], stats["verified"],
 		stats["vulns"], stats["nuclei"], stats["backups"], stats["redirects"], stats["js"])
-	b.enqueue("scan_finished", "scan:finish:"+taskID+":"+status, text, b.scanKeyboard(targetID))
+	b.enqueue("scan_finished", "scan:finish:"+taskID+":"+status, targetID, text, b.scanKeyboard(targetID))
 	b.enqueueValidFindingsSince(targetID, b.findingSweepStart(taskID, duration))
 	b.scans.Delete(taskID)
 }
@@ -1439,7 +1525,7 @@ func (b *TelegramBot) NotifyProgramScope(targetID, domain, programID, eventType,
 // as different workloads, and a watch round runs on its own 30-minute rhythm.
 func (b *TelegramBot) NotifyWatchScanStarted(taskID, targetID, domain string) {
 	text := "Watch round started\nTarget: " + b.targetLabel(context.Background(), targetID, domain) + "\nTask: " + shortBotID(taskID)
-	b.enqueue("watch_scan_started", "watch:start:"+taskID, text, b.scanKeyboard(targetID))
+	b.enqueue("watch_scan_started", "watch:start:"+taskID, targetID, text, b.scanKeyboard(targetID))
 }
 
 // NotifyWatchScanFinished reports the end of a breadth/watch round with the
@@ -1452,7 +1538,7 @@ func (b *TelegramBot) NotifyWatchScanFinished(taskID, targetID, domain, status s
 	if skippedSummary != "" {
 		text += "\n" + skippedSummary
 	}
-	b.enqueue("watch_scan_finished", "watch:finish:"+taskID+":"+status, text, b.scanKeyboard(targetID))
+	b.enqueue("watch_scan_finished", "watch:finish:"+taskID+":"+status, targetID, text, b.scanKeyboard(targetID))
 }
 
 // NotifyNewHosts delivers the grouped first-seen-alive alert for one watch
@@ -1494,7 +1580,7 @@ func (b *TelegramBot) NotifyNewHosts(eventKey, summary string, hosts []string, t
 			text += fmt.Sprintf("\n… +%d more in Changes", extra)
 		}
 	}
-	b.enqueue("new_host", eventKey, text, b.alertKeyboard(targetID))
+	b.enqueue("new_host", eventKey, targetID, text, b.alertKeyboard(targetID))
 }
 
 // Some first-class finding stores (verified Nuclei, backup exposure and open
@@ -1512,10 +1598,13 @@ func (b *TelegramBot) enqueueValidFindingsSince(targetID string, since time.Time
 		{`SELECT id,type,severity,url,COALESCE(parameter,''),'verified' FROM vuln_findings
 			WHERE target_id=? AND COALESCE(status,'finding')='finding' AND COALESCE(triage,'')<>'false_positive' AND created_at>=?`, []any{targetID, sinceSQL}},
 		// A candidate promoted during verification keeps its old created_at,
-		// so the sweep must look at the promotion timestamp instead (B7).
+		// so the sweep must look at the promotion timestamp instead (B7). The
+		// marker is set only once Telegram actually has a row, so unnotified
+		// promotions must stay eligible even when a later sweep has a newer
+		// `since` window (e.g. the first round after a reset was quiet).
 		{`SELECT id,type,severity,url,COALESCE(parameter,''),'promoted' FROM vuln_findings
 			WHERE target_id=? AND COALESCE(status,'finding')='finding' AND COALESCE(triage,'')<>'false_positive'
-			  AND verified_at>=? AND first_verified_notified=0`, []any{targetID, sinceSQL}},
+			  AND first_verified_notified=0`, []any{targetID}},
 		{`SELECT n.id,n.template_name,n.severity,n.matched_url,'',COALESCE(n.verification,'unverified') FROM nuclei_findings n
 			WHERE n.target_id=? AND n.verification='verified' AND n.verified_at>=?
 			  AND NOT EXISTS (
@@ -1573,8 +1662,10 @@ func (b *TelegramBot) enqueueValidFindingsSince(targetID string, since time.Time
 			Proof:     f.qualifier,
 		}
 		fallback := formatFindingBatch(label, []tgFindingItem{item}, nil)[0].text
-		b.enqueueBatched("finding", "finding:"+f.id, batchKey, targetID, fallback, item, kb, delay)
-		if f.qualifier == "promoted" {
+		queued := b.enqueueBatched("finding", "finding:"+f.id, batchKey, targetID, fallback, item, kb, delay)
+		if f.qualifier == "promoted" && queued {
+			// Quiet/enqueue failures leave the marker at 0 so a later sweep
+			// picks the promotion up once Telegram can accept it.
 			if _, err := b.h.db.Exec(`UPDATE vuln_findings SET first_verified_notified=1 WHERE id=?`, f.id); err != nil {
 				b.logDBError("telegram mark finding promoted notified", err)
 			}
