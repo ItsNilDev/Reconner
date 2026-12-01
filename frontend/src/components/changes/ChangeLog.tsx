@@ -202,7 +202,7 @@ function HostStatusBadge({ status }: { status?: number }) {
   return (
     <span
       className={cn(
-        'w-12 shrink-0 rounded border border-border px-1.5 py-0.5 text-center font-mono text-[10px] tabular-nums',
+        'shrink-0 rounded border border-border px-1.5 py-0.5 text-center font-mono text-xs tabular-nums',
         valid ? statusCodeColor(status!) : 'text-text-muted',
       )}
     >

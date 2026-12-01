@@ -724,6 +724,11 @@ describe('ChangeLog consolidated New hosts cards', () => {
     expect(screen.getByText('h6.watsons.com').closest('a')).toBeNull()
     expect(screen.getByText('200')).toBeInTheDocument()
     expect(screen.getAllByText('403')).toHaveLength(2)
+    // Status pill uses the same bordered mono style as the older status pills.
+    const statusPill = screen.getByText('200')
+    expect(statusPill).toHaveClass('rounded', 'border', 'border-border', 'px-1.5', 'py-0.5', 'font-mono', 'text-xs', 'tabular-nums')
+    expect(statusPill.className).not.toContain('w-12')
+    expect(statusPill.className).not.toContain('text-[10px]')
     // Status and severity sit inline with the host, not pinned to the far right.
     const hostRow = screen.getByText('admin.watsons.com').parentElement?.parentElement
     expect(hostRow).toHaveClass('flex', 'flex-wrap', 'items-center')
@@ -764,6 +769,10 @@ describe('ChangeLog consolidated New hosts cards', () => {
     expect(screen.getByText('h2.example.test').closest('a')).toBeNull()
     expect(document.querySelector('a[href^="javascript:"]')).toBeNull()
     expect(screen.getByText('DNS')).toBeInTheDocument()
+    const dnsPill = screen.getByText('DNS')
+    expect(dnsPill).toHaveClass('rounded', 'border', 'border-border', 'px-1.5', 'py-0.5', 'font-mono', 'text-xs', 'tabular-nums')
+    expect(dnsPill.className).not.toContain('w-12')
+    expect(dnsPill.className).not.toContain('text-[10px]')
     expect(screen.getByText('h10.example.test')).toBeInTheDocument()
     expect(screen.queryByText('h11.example.test')).not.toBeInTheDocument()
 
