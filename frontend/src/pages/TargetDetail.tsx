@@ -570,7 +570,6 @@ export default function TargetDetail() {
   const [assetBusy, setAssetBusy] = useState(false)
   const [assetSearch, setAssetSearch] = useState('')
   const [assetFilter, setAssetFilter] = useState<'all' | 'approved' | 'suspended' | 'new'>('all')
-  const [quickAddingAsset, setQuickAddingAsset] = useState<string | null>(null)
   const [assetsOpen, setAssetsOpen] = useState(true)
   const [oosOpen, setOosOpen] = useState(true)
   const [historyOpen, setHistoryOpen] = useState(true)
@@ -771,21 +770,6 @@ export default function TargetDetail() {
     try { await targetsApi.addAsset(id, v, '', newAssetType === 'auto' ? undefined : newAssetType); setNewAsset(''); loadAssets(); addToast('success', 'Asset added') }
     catch (e) { addToast('error', e instanceof Error ? e.message : 'Failed to add asset') }
     finally { setAssetBusy(false) }
-  }
-
-  const quickAddAsset = async (value: string, assetType: 'domain' | 'url') => {
-    const v = value.trim()
-    if (!v || !id) return
-    setQuickAddingAsset(v)
-    try {
-      await targetsApi.addAsset(id, v, '', assetType)
-      loadAssets()
-      addToast('success', 'Added to Assets')
-    } catch (e) {
-      addToast('error', e instanceof Error ? e.message : 'Failed to add asset')
-    } finally {
-      setQuickAddingAsset(prev => (prev === v ? null : prev))
-    }
   }
 
   const resolveScopeEvent = async (event: BountyScopeEvent, decision: 'approve' | 'reject') => {
@@ -1044,10 +1028,6 @@ export default function TargetDetail() {
   const footerShownCount = isVulnTab ? vulnGroupPage.length : pageData.length
   const footerTotalCount = isVulnTab ? vulnGroups.length : filteredData.length
   const footerHasMore = isVulnTab ? vulnGroups.length > visibleCount : hasMore
-  const assetValueSet = useMemo(
-    () => new Set(assets.map(a => a.value.trim().toLowerCase())),
-    [assets],
-  )
 
   const buildServerParams = (
     t: string,
@@ -2328,17 +2308,6 @@ export default function TargetDetail() {
                               <span title="Discovered via virtual-host scan (not in DNS)" className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-accent/20 text-accent-hover shrink-0">vhost</span>
                             )}
                             <CopyButton text={s.subdomain} />
-                            {!assetValueSet.has(s.subdomain.trim().toLowerCase()) && (
-                              <button
-                                type="button"
-                                disabled={quickAddingAsset === s.subdomain.trim()}
-                                onClick={() => quickAddAsset(s.subdomain, 'domain')}
-                                title="Add host to project Assets"
-                                className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                              >
-                                + Asset
-                              </button>
-                            )}
                           </div>
                         </td>
                         <td className="table-cell font-mono text-xs">{s.ip || '—'}</td>
@@ -2355,17 +2324,6 @@ export default function TargetDetail() {
                           <div className="flex items-center gap-1.5">
                             <a href={s.url} target="_blank" rel="noreferrer" className="text-accent hover:underline text-xs font-mono truncate">{truncate(s.url, 60)}</a>
                             <CopyButton text={s.url} />
-                            {!assetValueSet.has(s.url.trim().toLowerCase()) && (
-                              <button
-                                type="button"
-                                disabled={quickAddingAsset === s.url.trim()}
-                                onClick={() => quickAddAsset(s.url, 'url')}
-                                title="Add URL to project Assets"
-                                className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                              >
-                                + Asset
-                              </button>
-                            )}
                             {s.waf && (
                               <span title={`Behind WAF: ${s.waf}`}
                                 className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-severity-medium/15 text-severity-medium whitespace-nowrap">

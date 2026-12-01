@@ -37,11 +37,23 @@ const bountyScope: ChangeEntry = {
   detected_at: '2026-01-04 10:00:00',
 }
 
-// None of these belong in the default view.
+const techChangeRow: ChangeEntry = {
+  ...watchHost,
+  id: 't-tech',
+  source: 'monitor',
+  change_type: 'tech_change',
+  category: 'tech',
+  task_id: '',
+  url: 'https://alpha.test',
+  old_value: 'nginx',
+  new_value: 'caddy',
+  metadata: undefined,
+}
+
+// None of these belong in Daily signals.
 const noiseRows: ChangeEntry[] = [
   { ...watchHost, id: 'n1', change_type: 'status_change', category: 'http', url: 'https://alpha.test', metadata: undefined, new_value: 'status=200' },
   { ...alertRow, id: 'n2', change_type: 'finding', new_value: 'Finding text' },
-  { ...watchHost, id: 'n3', source: 'monitor', change_type: 'tech_change', category: 'tech', task_id: '', metadata: undefined },
   { ...alertRow, id: 'n4', change_type: 'scan_deep' },
 ]
 
@@ -86,6 +98,7 @@ function lastSeenAllUrl(fetchMock: ReturnType<typeof vi.fn>): string {
 
 function matchesDefaultView(r: ChangeEntry): boolean {
   if (r.source === 'watch' && r.change_type === 'new_subdomain') return true
+  if ((r.source === 'watch' || r.source === 'monitor') && r.change_type === 'tech_change') return true
   if ((r.source === 'watch' || r.source === 'monitor') &&
     (r.change_type === 'status_change' || r.change_type === 'http_change' || r.change_type === 'page_change')) {
     const parsed = parseStatusTransition(r.old_value || '', r.new_value || '')
@@ -146,7 +159,7 @@ describe('ChangeLog loading and refresh', () => {
   it('renders cards and clears the skeleton after the first load', async () => {
     installFetch()
     render(<ChangeLog />)
-    expect(await screen.findByText('NEW HOST')).toBeInTheDocument()
+    expect(await screen.findByText('NEW HOSTS')).toBeInTheDocument()
     await vi.waitFor(() => {
       expect(document.querySelectorAll('.skeleton').length).toBe(0)
     })
@@ -179,7 +192,7 @@ describe('ChangeLog loading and refresh', () => {
     const fetchMock = installFetch()
     const wsMock = captureWs()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     const before = changesCount(fetchMock)
     wsMock.fire('task_progress')
@@ -202,7 +215,7 @@ describe('ChangeLog loading and refresh', () => {
     const fetchMock = installFetch()
     captureWs()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     const before = changesCount(fetchMock)
     await vi.advanceTimersByTimeAsync(60_000)
@@ -212,29 +225,38 @@ describe('ChangeLog loading and refresh', () => {
   it('requests at most 20 watch rounds', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
     expect(lastUrl(fetchMock, '/api/watch/rounds?')).toContain('limit=20')
   })
 })
 
 describe('ChangeLog default feed', () => {
-  it('requests default_view=1 in Daily signals mode and omits it for All history or category filters', async () => {
-    const fetchMock = installFetch({ rows: [...noiseRows, bountyScope] })
+  it('defaults to All history, places All history before Daily signals, and includes tech_change in Daily signals', async () => {
+    const fetchMock = installFetch({ rows: [...noiseRows, techChangeRow, bountyScope] })
     render(<ChangeLog />)
 
     expect(await screen.findByText('api.beta.test · Example Program · Scope modified.')).toBeInTheDocument()
-    expect(lastChangesUrl(fetchMock)).toContain('default_view=1')
-    expect(screen.queryByText('STATUS CODE')).not.toBeInTheDocument()
-    expect(screen.queryByText('TECHNOLOGIES')).not.toBeInTheDocument()
+    expect(lastChangesUrl(fetchMock)).not.toContain('default_view=1')
+    expect(screen.getByText('TECHNOLOGIES')).toBeInTheDocument()
+    expect(screen.getByText('FINDING')).toBeInTheDocument()
+    expect(screen.getByText('SCAN DEEP')).toBeInTheDocument()
+
+    const feedModeGroup = screen.getByRole('group', { name: 'Feed mode' })
+    const modeButtons = Array.from(feedModeGroup.querySelectorAll('button')).map(b => b.textContent?.trim())
+    expect(modeButtons).toEqual(['All history', 'Daily signals'])
+    expect(screen.getByRole('button', { name: 'All history' })).toHaveClass('active')
+    expect(screen.getByRole('button', { name: 'Daily signals' })).not.toHaveClass('active')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Daily signals' }))
+    await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('default_view=1'))
+    expect(await screen.findByText('TECHNOLOGIES')).toBeInTheDocument()
+    expect(screen.getByText('api.beta.test · Example Program · Scope modified.')).toBeInTheDocument()
     expect(screen.queryByText('FINDING')).not.toBeInTheDocument()
     expect(screen.queryByText('SCAN DEEP')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'All history' }))
     await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).not.toContain('default_view=1'))
-    expect(await screen.findByText('TECHNOLOGIES')).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Daily signals' }))
-    await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('default_view=1'))
+    expect(await screen.findByText('FINDING')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Scripts & Security' }))
     await vi.waitFor(() => {
@@ -258,7 +280,7 @@ describe('ChangeLog filter controls', () => {
   it('switches mutually-exclusive type tabs and All clears category', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'New hosts' }))
     await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('category=hosts'))
@@ -288,7 +310,7 @@ describe('ChangeLog filter controls', () => {
   it('sends status class, exact codes, source alerts and search as query params', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     expect(screen.getByText('Status codes')).toBeInTheDocument()
@@ -312,7 +334,7 @@ describe('ChangeLog filter controls', () => {
   it('shows muted status-codes helper note only on non-HTTP tabs', async () => {
     installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     expect(screen.queryByText('Matches rows carrying HTTP status codes')).not.toBeInTheDocument()
@@ -327,7 +349,7 @@ describe('ChangeLog filter controls', () => {
   it('drops invalid status codes instead of truncating them', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     fireEvent.change(screen.getByPlaceholderText('200,403'), { target: { value: '20,2000,abc,403' } })
@@ -341,7 +363,7 @@ describe('ChangeLog filter controls', () => {
   it('passes the new filters through to mark-all-read', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Scripts & Security' }))
     await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('category=security,headers,scripts'))
@@ -359,7 +381,7 @@ describe('ChangeLog filter controls', () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
     await vi.advanceTimersByTimeAsync(0)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     // Type and click within the 300ms debounce window. The seen-all request
     // must carry the raw text, not the still-empty debounced value.
@@ -374,7 +396,7 @@ describe('ChangeLog filter controls', () => {
   it('clears source alerts and drops category=alerts when clicking the All tab', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
     fireEvent.change(screen.getByLabelText('Source'), { target: { value: 'alerts' } })
@@ -388,14 +410,19 @@ describe('ChangeLog filter controls', () => {
   it('switches feed mode out of Daily signals on search and restores default_view=1 when clicking Daily signals', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     const dailyBtn = screen.getByRole('button', { name: 'Daily signals' })
     const allHistoryBtn = screen.getByRole('button', { name: 'All history' })
     const searchInput = screen.getByPlaceholderText('Search changes…') as HTMLInputElement
 
+    expect(allHistoryBtn).toHaveClass('active')
+    expect(dailyBtn).not.toHaveClass('active')
+
+    fireEvent.click(dailyBtn)
     expect(dailyBtn).toHaveClass('active')
     expect(allHistoryBtn).not.toHaveClass('active')
+    await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('default_view=1'))
 
     fireEvent.change(searchInput, { target: { value: 'alpha' } })
     expect(dailyBtn).not.toHaveClass('active')
@@ -418,8 +445,11 @@ describe('ChangeLog filter controls', () => {
   it('stays in All history after selecting a type tab and returning to All', async () => {
     const fetchMock = installFetch()
     render(<ChangeLog />)
-    await vi.waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
-    expect(lastChangesUrl(fetchMock)).toContain('default_view=1')
+    await vi.waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
+    expect(lastChangesUrl(fetchMock)).not.toContain('default_view=1')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Daily signals' }))
+    await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('default_view=1'))
 
     fireEvent.click(screen.getByRole('button', { name: 'Status & Redirects' }))
     await vi.waitFor(() => {
@@ -434,7 +464,7 @@ describe('ChangeLog filter controls', () => {
     expect(screen.getByRole('button', { name: 'Daily signals' })).not.toHaveClass('active')
   })
 
-  it('clears activeEventId and drops event_id when clicking a Row 2 tab', async () => {
+  it('clears activeEventId and drops event_id when clicking a Row 2 tab or Daily signals', async () => {
     const fetchMock = installFetch({ rows: [watchHost] })
     const onClearEventId = vi.fn()
     render(<MemoryRouter><ChangeLog initialEventId="a1" onClearEventId={onClearEventId} /></MemoryRouter>)
@@ -447,6 +477,23 @@ describe('ChangeLog filter controls', () => {
     expect(screen.queryByText('Showing focused event')).not.toBeInTheDocument()
     await vi.waitFor(() => {
       expect(lastChangesUrl(fetchMock)).toContain('category=title')
+      expect(lastChangesUrl(fetchMock)).not.toContain('event_id=')
+    })
+  })
+
+  it('clears activeEventId and activates Daily signals when clicking Daily signals from a focused event', async () => {
+    const fetchMock = installFetch({ rows: [watchHost] })
+    const onClearEventId = vi.fn()
+    render(<MemoryRouter><ChangeLog initialEventId="a1" onClearEventId={onClearEventId} /></MemoryRouter>)
+
+    await vi.waitFor(() => expect(lastChangesUrl(fetchMock)).toContain('event_id=a1'))
+    expect(screen.getByText('Showing focused event')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Daily signals' }))
+    expect(onClearEventId).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('Showing focused event')).not.toBeInTheDocument()
+    await vi.waitFor(() => {
+      expect(lastChangesUrl(fetchMock)).toContain('default_view=1')
       expect(lastChangesUrl(fetchMock)).not.toContain('event_id=')
     })
   })
@@ -472,9 +519,6 @@ describe('ChangeLog scope event renderer', () => {
     installFetch({ rows: [legacyLanded] })
     render(<MemoryRouter><ChangeLog /></MemoryRouter>)
 
-    // Legacy notification rows are hidden in the default view. All history
-    // exposes them so the renderer can be exercised.
-    fireEvent.click(screen.getByRole('button', { name: 'All history' }))
     const summary = 'api.legacy.test · Example Program · Host landed.'
     expect(await screen.findByText(summary)).toBeInTheDocument()
     expect(screen.getByText('Approved')).toBeInTheDocument()
@@ -504,7 +548,6 @@ describe('ChangeLog scope event renderer', () => {
     installFetch({ rows: [scopeAdded, legacyLanded] })
     render(<MemoryRouter><ChangeLog /></MemoryRouter>)
 
-    fireEvent.click(screen.getByRole('button', { name: 'All history' }))
     const addedSummary = 'api.gamma.test · Example Program · Added to program scope.'
     const landedSummary = 'api.legacy.test · Example Program · Host landed.'
     expect(await screen.findByText(addedSummary)).toBeInTheDocument()
@@ -518,7 +561,7 @@ describe('ChangeLog scope event renderer', () => {
   it('renders the detail Drawer as a portal into document.body and closes on Escape', async () => {
     installFetch({ rows: [watchHost] })
     const { container } = render(<MemoryRouter><ChangeLog /></MemoryRouter>)
-    expect(await screen.findByText('NEW HOST')).toBeInTheDocument()
+    expect(await screen.findByText('NEW HOSTS')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Details' }))
     const dialog = screen.getByRole('dialog')
@@ -615,7 +658,6 @@ describe('ChangeLog per-item Diff buttons', () => {
     installFetch({ rows: [cssItem] })
     render(<MemoryRouter><ChangeLog /></MemoryRouter>)
 
-    fireEvent.click(screen.getByRole('button', { name: 'All history' }))
     expect(await screen.findByText('STYLESHEET')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'Diff' })).toHaveLength(1)
   })
@@ -624,7 +666,6 @@ describe('ChangeLog per-item Diff buttons', () => {
     installFetch({ rows: [cssItem, jsItemSameCard] })
     render(<MemoryRouter><ChangeLog /></MemoryRouter>)
 
-    fireEvent.click(screen.getByRole('button', { name: 'All history' }))
     expect(await screen.findByText('STYLESHEET')).toBeInTheDocument()
     expect(screen.getByText('JAVASCRIPT')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'Diff' })).toHaveLength(2)
@@ -633,5 +674,97 @@ describe('ChangeLog per-item Diff buttons', () => {
     const dialog = screen.getByRole('dialog')
     const drawerDiffBtns = Array.from(dialog.querySelectorAll('button')).filter(b => b.textContent === 'Diff')
     expect(drawerDiffBtns).toHaveLength(2)
+  })
+})
+
+describe('ChangeLog consolidated New hosts cards', () => {
+  it('merges legacy split new_subdomain rows for the same task_id into one card without in-scope badges', async () => {
+    const legacyRowA: ChangeEntry = {
+      id: 'nh-1', source: 'watch', target_id: 't1', target_name: 'watsons.com',
+      task_id: 'round-9', url: 'https://admin.watsons.com', change_type: 'new_subdomain',
+      category: 'assets', severity: 'medium', seen: false,
+      old_value: '', new_value: '1 new subdomain(s)',
+      metadata: {
+        status: 200,
+        in_scope: true,
+        server: 'nginx',
+        total: 1,
+        hosts: ['admin.watsons.com'],
+        members: [{ host: 'admin.watsons.com', in_scope: true }],
+      },
+      detected_at: '2026-01-08 10:00:00',
+    }
+    const legacyRowB: ChangeEntry = {
+      id: 'nh-2', source: 'watch', target_id: 't1', target_name: 'watsons.com',
+      task_id: 'round-9', url: 'https://fr.watsons.com', change_type: 'new_subdomain',
+      category: 'assets', severity: 'low', seen: false,
+      old_value: '', new_value: '2 new subdomain(s)',
+      metadata: {
+        status: 403,
+        in_scope: true,
+        server: 'cloudflare',
+        total: 2,
+        hosts: ['fr.watsons.com', 'h6.watsons.com'],
+        members: [
+          { host: 'fr.watsons.com', in_scope: true },
+          { host: 'h6.watsons.com', in_scope: false },
+        ],
+      },
+      detected_at: '2026-01-08 10:00:01',
+    }
+    installFetch({ rows: [legacyRowA, legacyRowB] })
+    render(<MemoryRouter><ChangeLog /></MemoryRouter>)
+
+    expect(await screen.findByText('NEW HOSTS')).toBeInTheDocument()
+    // Merged into a single card (only one Details button and one (3) count).
+    expect(screen.getAllByRole('button', { name: 'Details' })).toHaveLength(1)
+    expect(screen.getByText('(3)')).toBeInTheDocument()
+    expect(screen.getByText('admin.watsons.com').closest('a')).toHaveAttribute('href', 'https://admin.watsons.com')
+    expect(screen.getByText('fr.watsons.com').closest('a')).toHaveAttribute('href', 'https://fr.watsons.com')
+    expect(screen.getByText('h6.watsons.com').closest('a')).toBeNull()
+    expect(screen.getByText('200')).toBeInTheDocument()
+    expect(screen.getAllByText('403')).toHaveLength(2)
+    expect(document.body.textContent).not.toContain('in scope')
+    expect(document.body.textContent).not.toContain('out of scope')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('3 new host(s)')
+    expect(dialog.textContent).not.toContain('in scope')
+    expect(dialog.textContent).not.toContain('out of scope')
+  })
+
+  it('renders vertical rows with DNS fallback, blocks unsafe URLs, and expands/collapses past 10 hosts', async () => {
+    const entries = Array.from({ length: 12 }, (_, idx) => ({
+      host: `h${idx + 1}.example.test`,
+      url: idx === 0 ? 'https://h1.example.test' : idx === 1 ? 'javascript:alert(1)' : '',
+      status: idx === 0 ? 200 : idx === 1 ? 0 : 403,
+      severity: idx === 0 ? 'medium' : 'low',
+    }))
+    const consolidatedRow: ChangeEntry = {
+      id: 'nh-big', source: 'watch', target_id: 't1', target_name: 'example.test',
+      task_id: 'round-big', url: '', change_type: 'new_subdomain',
+      category: 'assets', severity: 'medium', seen: false,
+      old_value: '', new_value: '12 new host(s)',
+      metadata: { total: 12, truncated: false, hosts: entries.map(e => e.host), entries },
+      detected_at: '2026-01-09 10:00:00',
+    }
+    installFetch({ rows: [consolidatedRow] })
+    render(<MemoryRouter><ChangeLog /></MemoryRouter>)
+
+    expect(await screen.findByText('h1.example.test')).toBeInTheDocument()
+    expect(screen.getByText('h1.example.test').closest('a')).toHaveAttribute('href', 'https://h1.example.test')
+    expect(screen.getByText('h2.example.test').closest('a')).toBeNull()
+    expect(document.querySelector('a[href^="javascript:"]')).toBeNull()
+    expect(screen.getByText('DNS')).toBeInTheDocument()
+    expect(screen.getByText('h10.example.test')).toBeInTheDocument()
+    expect(screen.queryByText('h11.example.test')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 12 hosts' }))
+    expect(screen.getByText('h11.example.test')).toBeInTheDocument()
+    expect(screen.getByText('h12.example.test')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer' }))
+    expect(screen.queryByText('h11.example.test')).not.toBeInTheDocument()
   })
 })

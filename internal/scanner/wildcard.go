@@ -85,8 +85,9 @@ func (z wildcardZone) hasEvidence() bool {
 // answers the admission-gate questions per candidate name. A nil profile
 // behaves like "no wildcard evidence", which keeps test paths simple.
 type wildcardProfile struct {
-	apex     wildcardZone
-	branches []wildcardZone
+	apexDomain string
+	apex       wildcardZone
+	branches   []wildcardZone
 }
 
 // normalizeSubdomainName lowercases and trims a trailing dot so wildcard
@@ -104,8 +105,10 @@ func mapKeys(m map[string]bool) []string {
 	return out
 }
 
-// zonesFor returns every zone whose suffix covers name: the apex zone always
-// applies, plus each branch zone whose suffix the name sits strictly under
+// zonesFor returns every zone whose suffix covers name: the apex zone applies
+// to strict descendants of apexDomain (never the apex itself, because a DNS
+// wildcard *.apex covers descendants while the apex may legitimately share an
+// IP), plus each branch zone whose suffix the name sits strictly under
 // (name != suffix). Branch suffixes are matched on full-suffix boundaries so
 // "es.git.example.com" cannot satisfy a "git.example.com" zone via a partial
 // label match.
@@ -113,7 +116,9 @@ func (p *wildcardProfile) zonesFor(name string) []wildcardZone {
 	name = normalizeSubdomainName(name)
 	zones := make([]wildcardZone, 0, 3)
 	if p != nil {
-		zones = append(zones, p.apex)
+		if p.apexDomain == "" || name != normalizeSubdomainName(p.apexDomain) {
+			zones = append(zones, p.apex)
+		}
 		for i := range p.branches {
 			if strings.HasSuffix(name, "."+p.branches[i].suffix) {
 				zones = append(zones, p.branches[i])
@@ -548,7 +553,8 @@ func detectBranchWildcards(ctx context.Context, apex string, candidates []string
 // detectBranchWildcards once the candidate list is known.
 func detectWildcard(domain string, r *net.Resolver, servers []string, logFn LogFunc) *wildcardProfile {
 	profile := &wildcardProfile{
-		apex: probeWildcardZone(domain, "", r, servers, logFn),
+		apexDomain: normalizeSubdomainName(domain),
+		apex:       probeWildcardZone(domain, "", r, servers, logFn),
 	}
 	if profile.apex.hasEvidence() {
 		logFn("warn", "subdomain_enum", fmt.Sprintf(
@@ -563,6 +569,9 @@ func detectWildcard(domain string, r *net.Resolver, servers []string, logFn LogF
 func (p *wildcardProfile) detectBranches(ctx context.Context, apex string, candidates []string, r *net.Resolver, servers []string, maxBranches int, logFn LogFunc) {
 	if p == nil || len(candidates) == 0 {
 		return
+	}
+	if p.apexDomain == "" {
+		p.apexDomain = normalizeSubdomainName(apex)
 	}
 	p.branches = detectBranchWildcards(ctx, apex, candidates, r, servers, maxBranches, logFn)
 }

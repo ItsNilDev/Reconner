@@ -403,7 +403,8 @@ type strictScopeKey string
 const ctxStrictWatchScope strictScopeKey = "strict_watch_scope"
 
 // WithStrictWatchScope installs a program-eligible host set. Map keys are either
-// a bare apex host (exact) or "*.base" (wildcard, descendants only).
+// an exact host (including hosts of approved subpath-scoped entries so http_probe
+// does not drop them) or "*.base" (wildcard, covering apex and descendants).
 func WithStrictWatchScope(ctx context.Context, entries []WatchScopeEntry) context.Context {
 	set := map[string]bool{}
 	for _, e := range entries {
@@ -441,7 +442,7 @@ func hostInScope(ctx context.Context, host string) bool {
 		for allowed := range strict {
 			if strings.HasPrefix(allowed, "*.") {
 				base := strings.TrimPrefix(allowed, "*.")
-				if strings.HasSuffix(host, "."+base) {
+				if host == base || strings.HasSuffix(host, "."+base) {
 					return true
 				}
 			} else if host == allowed {
@@ -495,4 +496,29 @@ func filterHostsByHostScope(ctx context.Context, hosts []string) []string {
 		}
 	}
 	return kept
+}
+
+// ── Deferred new-host notification (deep scans) ──────────────────────────────
+// When a scheduler task orchestrates a deep scan across multiple roots followed
+// by http_probe, SubdomainScanner defers per-root new_host notifications so the
+// scheduler can emit one consolidated new_host notification with HTTP statuses
+// once the scan finishes.
+
+type deferNewHostNotifyKey string
+
+const ctxDeferNewHostNotify deferNewHostNotifyKey = "defer_new_host_notify"
+
+// WithDeferNewHostNotify instructs SubdomainScanner not to emit per-root
+// new_host notifications mid-scan.
+func WithDeferNewHostNotify(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxDeferNewHostNotify, true)
+}
+
+// deferNewHostNotify reports whether per-root new_host notifications are
+// deferred to the orchestrating task.
+func deferNewHostNotify(ctx context.Context) bool {
+	if v, ok := ctx.Value(ctxDeferNewHostNotify).(bool); ok {
+		return v
+	}
+	return false
 }

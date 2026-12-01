@@ -2251,7 +2251,7 @@ func (s *Scheduler) validateScopeOverrideE(ctx context.Context, targetID, scopeO
 	host := scanner.URLHost(value)
 	if apex, ok := scanner.NormalizeSubdomainWildcardApex(value); ok {
 		host = apex
-	} else if scanner.IsWildcardScopePattern(value) {
+	} else if scanner.IsSubdomainWildcardIdentifier(value) {
 		if roots := normalizeSubdomainRoots([]string{value}); len(roots) > 0 {
 			host = roots[0]
 		}
@@ -2275,7 +2275,7 @@ func (s *Scheduler) validateScopeOverrideE(ctx context.Context, targetID, scopeO
 		}
 		return nil
 	}
-	if !state.allowsHost(ctx, host) {
+	if !state.allowsAsset(ctx, value) {
 		return fmt.Errorf("scope asset %q is not eligible under current scope", scopeOverride)
 	}
 	return nil
@@ -2445,28 +2445,39 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 	// makes. Load them once here and attach them to the task context below, then
 	// skip seeds that are already out of scope before any row is written (A1).
 	excl := state.exclusions
+	willEnumSubdomains := containsModule(sentModules, ModuleSubdomainEnum) && !containsModule(sentModules, "single_endpoint")
 	var endpointSeeds []string
 	for _, tok := range seeded {
 		if tok = strings.TrimSpace(tok); tok == "" {
 			continue
 		}
+		isWildcardSeed := scanner.IsSubdomainWildcardIdentifier(tok)
 		host, didSeed := scanner.SeedEndpointURL(ctx, s.db, targetID, tok)
 		if host == "" {
 			host = tok // not a URL — treat the token itself as the host
 		}
-		// A wildcard asset is a scope pattern, not a host. Store its apex so
-		// the DNS root fan-out covers the descendants but the probe never sees
-		// a literal "*" and no bogus new-host event is emitted.
-		if scanner.IsWildcardScopePattern(host) {
+		// A wildcard asset is a scope pattern, not a literal host. When
+		// subdomain_enum runs, let DNS resolution admit its apex if it resolves
+		// (avoiding dead ghost rows for delegation-only apexes); when only
+		// http_probe runs without subdomain_enum, seed the stripped apex so it
+		// can still be probed.
+		if isWildcardSeed || scanner.IsWildcardScopePattern(host) {
 			if roots := normalizeSubdomainRoots([]string{host}); len(roots) > 0 {
 				host = roots[0]
 			}
 			didSeed = false
+			if willEnumSubdomains && len(subdomainRoots) > 0 {
+				continue
+			}
 		}
 		// Apply exclusions AND the current positive project scope to every
 		// seed. A previously excluded or revoked service stays in history but
 		// gets no new request from this task.
-		if !state.allowsProjectHost(ctx, host) {
+		scopeCheck := tok
+		if isWildcardSeed {
+			scopeCheck = host
+		}
+		if !state.allowsProjectAsset(ctx, scopeCheck) {
 			continue
 		}
 		if didSeed {
@@ -2737,6 +2748,11 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 	// Watch rounds write a cheap before/after diff for their two modules. The
 	// Watch detail snapshots are no longer diffed after each phase. The host
 	// lifecycle emitter is the single source of default-feed events.
+	var beforeDeepSubdomains map[string]bool
+	if taskType != watchScanType && !networkTask && containsModule(modules, ModuleSubdomainEnum) {
+		beforeDeepSubdomains = s.snapshotSubdomainNames(ctx, targetID)
+		ctx = scanner.WithDeferNewHostNotify(ctx)
+	}
 
 	runPlannedModule := func(moduleCtx context.Context, module string) error {
 		moduleCtx = scanner.WithCoverageReporter(moduleCtx, func(metric scanner.CoverageMetric, delta int64) {
@@ -3163,6 +3179,10 @@ func (s *Scheduler) executeTask(parentCtx context.Context, taskID string) {
 
 	logFn("info", "scheduler", fmt.Sprintf("Task %s completed with status: %s", taskID, finalStatus))
 
+	if len(beforeDeepSubdomains) > 0 && finalStatus != "cancelled" && finalStatus != InterruptedStatus {
+		s.emitDeepNewHosts(context.Background(), taskID, targetID, targetDisplayOrDomain(target), beforeDeepSubdomains)
+	}
+
 	if s.notifier != nil && finalStatus != InterruptedStatus {
 		// Persist the terminal alert before the task goroutine exits. Keeping this
 		// synchronous prevents shutdown from closing the database between task
@@ -3285,6 +3305,45 @@ func (s *Scheduler) loadTaskScopeState(ctx context.Context, targetID string) (ta
 // allowsHost reports whether a value is currently allowed by exclusions and,
 // for linked projects, by program eligibility. A positive rule never overrides
 // an applicable deny.
+func (s *Scheduler) snapshotSubdomainNames(ctx context.Context, targetID string) map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.db.QueryContext(ctx, `SELECT subdomain FROM subdomains WHERE target_id=?`, targetID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && n != "" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// allowsAsset evaluates exclusions and linked program eligibility for either a
+// bare host or a full/subpath-scoped URL token (e.g. https://www.glassdoor.com/Salaries/*).
+func (st taskScopeState) allowsAsset(ctx context.Context, value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	host := scanner.URLHost(value)
+	if st.exclusions.ExcludesDestination(ctx, host) {
+		return false
+	}
+	if st.linked {
+		if strings.Contains(value, "://") || strings.Contains(value, "/") {
+			if _, _, ok := scanner.URLMatchesWatchScope(st.entries, value); !ok {
+				return false
+			}
+		} else if _, _, ok := scanner.HostMatchesWatchScope(st.entries, host); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (st taskScopeState) allowsHost(ctx context.Context, value string) bool {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -3396,6 +3455,17 @@ func (st taskScopeState) allowsProjectHost(ctx context.Context, value string) bo
 	if !st.allowsHost(ctx, value) {
 		return false
 	}
+	return st.allowsManualProjectHost(value)
+}
+
+func (st taskScopeState) allowsProjectAsset(ctx context.Context, value string) bool {
+	if !st.allowsAsset(ctx, value) {
+		return false
+	}
+	return st.allowsManualProjectHost(value)
+}
+
+func (st taskScopeState) allowsManualProjectHost(value string) bool {
 	if st.linked {
 		return true
 	}
@@ -3474,7 +3544,7 @@ func (s *Scheduler) loadProjectWebSeedsE(ctx context.Context, targetID string, s
 			if _, ok := state.allowsWildcardRoot(v, assetType); !ok {
 				continue
 			}
-		} else if !state.allowsHost(ctx, v) {
+		} else if !state.allowsAsset(ctx, v) {
 			continue
 		}
 		seen[v] = true
@@ -4550,7 +4620,8 @@ func (s *Scheduler) notifyScanDone(taskID, targetID, domain, taskType, status st
 	if taskType == watchScanType {
 		// Round health: how many first-seen-alive hosts this round announced.
 		var newHosts int
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM watch_round_changes WHERE task_id=? AND change_type='new_subdomain'`, taskID).Scan(&newHosts)
+		_ = s.db.QueryRow(`SELECT COALESCE(SUM(COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.total'), 1)), 0)
+			FROM watch_round_changes WHERE task_id=? AND change_type='new_subdomain'`, taskID).Scan(&newHosts)
 		stats["new_hosts"] = newHosts
 		// Scope landings are now bounty scope-change events, not watch-round
 		// stats. Reporting a hardcoded 0 here was always misleading.

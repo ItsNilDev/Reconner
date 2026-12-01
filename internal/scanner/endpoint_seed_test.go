@@ -180,3 +180,75 @@ func TestSeedPathSegmentsFromURLsRoutesToLFI(t *testing.T) {
 		t.Error("expected the download/report.pdf path segment to reach LFI's own insertion-point loader")
 	}
 }
+
+func TestPathWildcardEndpointSeeding(t *testing.T) {
+	for _, bare := range []string{
+		"https://api.fishbowlapp.com/*",
+		"https://api.fishbowlapp.com/**",
+		"api.fishbowlapp.com/*",
+	} {
+		if looksLikeEndpointURL(bare) {
+			t.Errorf("root path wildcard %q must be treated as bare host, not endpoint", bare)
+		}
+	}
+	if !looksLikeEndpointURL("https://www.glassdoor.com/Salaries/*") {
+		t.Fatal("subpath wildcard must still be treated as an endpoint URL")
+	}
+	if got := NormalizeEndpointURL("https://api.fishbowlapp.com/*"); got != "https://api.fishbowlapp.com/" {
+		t.Fatalf("NormalizeEndpointURL root wildcard = %q, want https://api.fishbowlapp.com/", got)
+	}
+	if got := NormalizeEndpointURL("https://www.glassdoor.com/Salaries/*"); got != "https://www.glassdoor.com/Salaries/" {
+		t.Fatalf("NormalizeEndpointURL subpath wildcard = %q, want https://www.glassdoor.com/Salaries/", got)
+	}
+
+	db, err := database.New(t.TempDir() + "/pathwild.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := database.RunMigrations(db); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	targetID := uuid.New().String()
+	if _, err := db.Exec(`INSERT INTO targets (id, domain) VALUES (?, 'glassdoor.com')`, targetID); err != nil {
+		t.Fatal(err)
+	}
+
+	host, seeded := SeedEndpointURL(ctx, db, targetID, "https://api.fishbowlapp.com/*")
+	if host != "api.fishbowlapp.com" || seeded {
+		t.Fatalf("SeedEndpointURL(root wildcard) = (%q,%v), want (api.fishbowlapp.com,false)", host, seeded)
+	}
+	var svcCount, paramCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM http_services WHERE target_id=?`, targetID).Scan(&svcCount); err != nil {
+		t.Fatal(err)
+	}
+	if svcCount != 0 {
+		t.Fatalf("root wildcard must not seed http_services, got %d", svcCount)
+	}
+
+	host, seeded = SeedEndpointURL(ctx, db, targetID, "https://www.glassdoor.com/Salaries/*")
+	if host != "www.glassdoor.com" || !seeded {
+		t.Fatalf("SeedEndpointURL(subpath wildcard) = (%q,%v), want (www.glassdoor.com,true)", host, seeded)
+	}
+	var seededURL string
+	if err := db.QueryRow(`SELECT url FROM http_services WHERE target_id=?`, targetID).Scan(&seededURL); err != nil {
+		t.Fatal(err)
+	}
+	if seededURL != "https://www.glassdoor.com/Salaries/" {
+		t.Fatalf("seeded http_service url = %q, want https://www.glassdoor.com/Salaries/", seededURL)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM parameters WHERE target_id=? AND value='*'`, targetID).Scan(&paramCount); err != nil {
+		t.Fatal(err)
+	}
+	if paramCount != 0 {
+		t.Fatalf("must not seed literal '*' path parameter, got %d", paramCount)
+	}
+	var pVal string
+	if err := db.QueryRow(`SELECT value FROM parameters WHERE target_id=? AND parameter='path0'`, targetID).Scan(&pVal); err != nil {
+		t.Fatal(err)
+	}
+	if pVal != "Salaries" {
+		t.Fatalf("path0 value = %q, want Salaries", pVal)
+	}
+}

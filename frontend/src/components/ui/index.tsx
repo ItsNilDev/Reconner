@@ -447,3 +447,9 @@ export const Table = ({ headers, children, empty }: { headers: string[]; childre
 )
 
 export { ErrorBoundary } from './ErrorBoundary'
+export {
+  BulkSelectionBar,
+  CardSelectCheckbox,
+  applyRangeSelection,
+  shouldIgnoreCardClick,
+} from './SelectionBar'

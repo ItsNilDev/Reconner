@@ -837,7 +837,7 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
     await waitFor(() => expect(historyCalls).toBeGreaterThan(initialHistoryCalls))
   })
 
-  it('confirms deletion of bounty:* assets, filters Assets, and quick-adds Hosts via + Asset', async () => {
+  it('confirms deletion of bounty:* assets, filters Assets, and omits + Asset on Hosts and URLs tabs', async () => {
     let currentAssets: Asset[] = [
       makeAsset({
         id: 'a-bounty',
@@ -855,12 +855,32 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
       }),
     ]
     let deletedAssetId: string | null = null
-    let addedAssetBody: Record<string, unknown> | null = null
     const confirmSpy = vi.spyOn(window, 'confirm')
 
     const subdomains: Subdomain[] = [
       { ...makeSubdomains(0, 1)[0], id: 'sub-b', subdomain: 'BOUNTY.EXAMPLE.COM' },
       { ...makeSubdomains(1, 1)[0], id: 'sub-h', subdomain: 'host-1.example.com' },
+    ]
+    const httpServices = [
+      {
+        id: 'http-1',
+        target_id: 't1',
+        url: 'https://host-1.example.com/login',
+        status_code: 200,
+        content_length: 1234,
+        content_type: 'text/html',
+        title: 'Login',
+        server: 'nginx',
+        technologies: [],
+        headers: {},
+        redirect_url: '',
+        response_time_ms: 42,
+        is_cdn: false,
+        cdn_name: '',
+        waf: '',
+        cms: '',
+        created_at: '2026-11-27T00:00:00Z',
+      },
     ]
 
     const fetchMock = mockBaseEndpoints(
@@ -869,18 +889,10 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
       {
         onRequest: (url, init) => {
           if (url.pathname === '/api/targets/t1/assets') {
-            if (init?.method === 'POST') {
-              addedAssetBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
-              const created = makeAsset({
-                id: 'a-added',
-                value: String(addedAssetBody.value || ''),
-                source: 'manual',
-                asset_type: String(addedAssetBody.asset_type || 'domain'),
-              })
-              currentAssets = [...currentAssets, created]
-              return ok(created)
-            }
             return ok(currentAssets)
+          }
+          if (url.pathname === '/api/targets/t1/http-services') {
+            return pageResp(httpServices, httpServices.length)
           }
           if (url.pathname === '/api/targets/t1/assets/a-bounty' && init?.method === 'DELETE') {
             deletedAssetId = 'a-bounty'
@@ -914,15 +926,14 @@ describe('TargetDetail Assets NEW badge, Out-of-scope, and ProgramHistory', () =
     expect(within(assetsCard).queryByText('bounty.example.com')).not.toBeInTheDocument()
     fireEvent.change(within(assetsCard).getByLabelText('Filter assets'), { target: { value: '' } })
 
-    // Quick + Asset on Hosts tab: hidden for BOUNTY.EXAMPLE.COM, works for host-1.example.com
+    // + Asset quick-add button is absent on Hosts tab
     await screen.findByText('host-1.example.com')
-    const existingHostRow = screen.getByText('BOUNTY.EXAMPLE.COM').closest('tr')!
-    const newHostRow = screen.getByText('host-1.example.com').closest('tr')!
-    expect(within(existingHostRow).queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument()
-    fireEvent.click(within(newHostRow).getByRole('button', { name: '+ Asset' }))
+    expect(screen.queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument()
 
-    await waitFor(() => expect(addedAssetBody).toEqual({ value: 'host-1.example.com', name: '', asset_type: 'domain' }))
-    await waitFor(() => expect(within(newHostRow).queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument())
+    // + Asset quick-add button is absent on URLs tab as well
+    fireEvent.click(screen.getByRole('button', { name: /URLs/ }))
+    await screen.findByText('https://host-1.example.com/login')
+    expect(screen.queryByRole('button', { name: '+ Asset' })).not.toBeInTheDocument()
 
     // Confirmation required for bounty:* asset deletion
     const bountyRow = within(assetsCard).getByText('bounty.example.com').closest('div')!.parentElement!

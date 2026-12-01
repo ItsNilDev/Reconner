@@ -526,13 +526,20 @@ func monitorAssetURL(value, assetType string) string {
 		assetType == "android" || assetType == "ios" || assetType == "hardware" || assetType == "source_code" || assetType == "other" {
 		return ""
 	}
+	v = StripPathWildcardGlob(v)
 	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
 		if u, err := url.Parse(v); err == nil && u.Hostname() != "" {
+			if strings.Contains(u.Hostname(), "*") {
+				return ""
+			}
 			return u.String()
 		}
 		return ""
 	}
 	if strings.ContainsAny(v, " \t\r\n,") {
+		return ""
+	}
+	if strings.Contains(strings.SplitN(v, "/", 2)[0], "*") {
 		return ""
 	}
 	return "https://" + strings.TrimPrefix(v, "//")
@@ -576,7 +583,7 @@ func monitorAssetCandidates(value, assetType, lastURL string) []string {
 		if lastURL != "" {
 			out = append(out, lastURL)
 		}
-		out = append(out, u, "http://"+strings.TrimPrefix(strings.TrimSpace(value), "//"))
+		out = append(out, u, "http://"+strings.TrimPrefix(u, "https://"))
 		seen := map[string]bool{}
 		uniq := out[:0]
 		for _, candidate := range out {

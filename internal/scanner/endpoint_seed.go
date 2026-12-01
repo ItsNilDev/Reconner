@@ -32,7 +32,7 @@ import (
 // meaningful path and/or query (i.e. an ENDPOINT, not just a host). A bare host or
 // a scheme+host with only "/" is handled by the normal host pipeline.
 func looksLikeEndpointURL(token string) bool {
-	token = strings.TrimSpace(token)
+	token = StripPathWildcardGlob(strings.TrimSpace(token))
 	if !strings.Contains(token, "://") {
 		// allow "host/path?x=1" without a scheme too.
 		if !strings.ContainsAny(token, "/?") {
@@ -52,7 +52,7 @@ func looksLikeEndpointURL(token string) bool {
 // normalizeEndpointURL returns the token as a fully-qualified URL (adding https://
 // when the scheme is missing), or "" if it cannot be parsed.
 func normalizeEndpointURL(token string) string {
-	token = strings.TrimSpace(token)
+	token = StripPathWildcardGlob(strings.TrimSpace(token))
 	if token == "" {
 		return ""
 	}

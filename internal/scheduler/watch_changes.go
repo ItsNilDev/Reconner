@@ -2,8 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -48,22 +46,73 @@ func joinWatchTechnologies(raw string) string {
 	return strings.Trim(raw, "[]\"")
 }
 
-type watchHostCandidate struct {
-	Host         string
-	FirstSeenAt  string
-	FirstAliveAt string
-	InScope      bool
-	ProgramID    string
-	AssetID      string
-	Service      watchHTTPSnapshot
-	Score        int
-	Fingerprint  string
+const (
+	newHostMetadataCap    = 500
+	newHostBellPreviewCap = 50
+)
+
+type newHostMetadataEntry struct {
+	Host     string `json:"host"`
+	URL      string `json:"url,omitempty"`
+	Status   int    `json:"status"`
+	Severity string `json:"severity"`
+	Title    string `json:"title,omitempty"`
+	Server   string `json:"server,omitempty"`
 }
 
-// emitWatchNewHosts writes the single new_subdomain event for each host that
-// is first seen alive in this round. The event row and its announced marker are
-// written in one transaction, so a crash can never duplicate an announcement.
-// The first finished watch round is a baseline and announces nothing.
+func highestNewHostSeverity(entries []newHostMetadataEntry) string {
+	for _, e := range entries {
+		if e.Severity == "medium" {
+			return "medium"
+		}
+	}
+	return "low"
+}
+
+func newHostSeverityRank(sev string) int {
+	switch sev {
+	case "critical":
+		return 0
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	case "low":
+		return 3
+	default:
+		return 4
+	}
+}
+
+func sortNewHostEntries(entries []newHostMetadataEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		ri, rj := newHostSeverityRank(entries[i].Severity), newHostSeverityRank(entries[j].Severity)
+		if ri != rj {
+			return ri < rj
+		}
+		validI := scanner.ValidHTTPStatus(entries[i].Status)
+		validJ := scanner.ValidHTTPStatus(entries[j].Status)
+		if validI != validJ {
+			return validI
+		}
+		if entries[i].Status != entries[j].Status {
+			return entries[i].Status < entries[j].Status
+		}
+		return entries[i].Host < entries[j].Host
+	})
+}
+
+type watchHostCandidate struct {
+	Host    string
+	InScope bool
+	Service watchHTTPSnapshot
+}
+
+// emitWatchNewHosts writes one consolidated new_subdomain event for all
+// in-scope hosts first seen alive in this round. The event row and announced
+// markers for all evaluated candidates are written in one transaction, so a
+// crash can never duplicate an announcement and out-of-scope hosts never
+// re-trigger. The first finished watch round is a baseline and announces nothing.
 func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID string) []watchChange {
 	finished := 0
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks
@@ -86,8 +135,7 @@ func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID stri
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT w.host, COALESCE(w.first_seen_at,''), COALESCE(w.first_alive_at,''),
-			COALESCE(w.program_id,''), COALESCE(w.asset_id,''), COALESCE(s.is_alive,0)
+		SELECT w.host, COALESCE(s.is_alive,0)
 		FROM watch_hosts w
 		LEFT JOIN subdomains s ON s.target_id=w.target_id AND s.subdomain=w.host
 		WHERE w.target_id=? AND w.first_alive_at IS NOT NULL AND w.announced_at IS NULL
@@ -97,14 +145,14 @@ func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID stri
 		return nil
 	}
 	type rawCandidate struct {
-		host, firstSeen, firstAlive, programID, assetID string
-		alive                                           bool
+		host  string
+		alive bool
 	}
 	var raw []rawCandidate
 	for rows.Next() {
 		var c rawCandidate
 		var alive int
-		if err := rows.Scan(&c.host, &c.firstSeen, &c.firstAlive, &c.programID, &c.assetID, &alive); err != nil {
+		if err := rows.Scan(&c.host, &alive); err != nil {
 			_ = rows.Close()
 			s.logger.Warn("watch new-host: candidate scan failed", "error", err)
 			return nil
@@ -150,146 +198,96 @@ func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID stri
 			}
 			continue
 		}
-		inScope, programID, assetID := false, c.programID, c.assetID
+		inScope := false
 		if state.linked {
-			inScope, programID, assetID = scanner.MatchWatchEligibleHost(ctx, state.entries, state.exclusions, c.host)
-			if !inScope {
-				programID, assetID = c.programID, c.assetID
-			}
+			inScope, _, _ = scanner.MatchWatchEligibleHost(ctx, state.entries, state.exclusions, c.host)
 		} else {
 			inScope = state.allowsProjectHost(ctx, c.host)
 		}
-		svc := svcByHost[normalizeWatchedHost(c.host)]
 		candidates = append(candidates, watchHostCandidate{
-			Host: c.host, FirstSeenAt: c.firstSeen, FirstAliveAt: c.firstAlive,
-			InScope: inScope, ProgramID: programID, AssetID: assetID,
-			Service: svc, Score: scoreWatchCandidate(svc, inScope),
-			Fingerprint: watchFingerprint(svc),
+			Host:    c.host,
+			InScope: inScope,
+			Service: svcByHost[normalizeWatchedHost(c.host)],
 		})
 	}
 	if len(candidates) == 0 {
 		return nil
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].InScope != candidates[j].InScope {
-			return candidates[i].InScope
-		}
-		if candidates[i].Score != candidates[j].Score {
-			return candidates[i].Score > candidates[j].Score
-		}
-		return candidates[i].Host < candidates[j].Host
-	})
-
-	// Fold identical responses into one event. The representative carries the
-	// probed URL; fleet metadata carries every host in the group.
-	groups := make([]watchHostCandidate, 0, len(candidates))
-	// Keep scope per member. One in-scope host in a fleet must not label every
-	// other member as in scope (A9).
-	members := make(map[string][]map[string]any, len(candidates))
-	byFP := map[string]int{}
+	entries := make([]newHostMetadataEntry, 0, len(candidates))
 	for _, c := range candidates {
-		if idx, ok := byFP[c.Fingerprint]; ok {
-			members[c.Fingerprint] = append(members[c.Fingerprint], map[string]any{"host": c.Host, "in_scope": c.InScope})
-			if !groups[idx].InScope && c.InScope {
-				groups[idx].InScope = true
-				groups[idx].Host = c.Host
-				groups[idx].Service = c.Service
-				groups[idx].ProgramID = c.ProgramID
-				groups[idx].AssetID = c.AssetID
-			}
+		if !c.InScope {
 			continue
 		}
-		byFP[c.Fingerprint] = len(groups)
-		groups = append(groups, c)
-		members[c.Fingerprint] = []map[string]any{{"host": c.Host, "in_scope": c.InScope}}
-	}
-
-	capK := 20
-	if s.cfg != nil && s.cfg.WatchNotifyHostCap > 0 {
-		capK = s.cfg.WatchNotifyHostCap
-	}
-	visible := groups
-	truncated := 0
-	if len(visible) > capK {
-		visible = visible[:capK]
-		for _, g := range groups[capK:] {
-			truncated += len(members[g.Fingerprint])
-		}
-	}
-
-	changes := make([]watchChange, 0, len(visible)+1)
-	for _, g := range visible {
-		memberRows := members[g.Fingerprint]
-		hosts := make([]string, 0, len(memberRows))
-		for _, m := range memberRows {
-			if h, ok := m["host"].(string); ok {
-				hosts = append(hosts, h)
-			}
-		}
-		statusLabel := "DNS discovery"
-		statusKnown := false
-		if scanner.ValidHTTPStatus(g.Service.StatusCode) {
-			statusLabel = fmt.Sprintf("HTTP %d", g.Service.StatusCode)
-			statusKnown = true
-		}
-		meta := map[string]any{
-			"host": g.Host, "hosts": hosts, "members": memberRows, "fleet.size": len(hosts),
-			"status": g.Service.StatusCode, "status_label": statusLabel,
-			"status_known": statusKnown, "title": g.Service.Title,
-			"server": g.Service.Server, "tech": watchTechList(g.Service.Technologies),
-			"ip": "", "source": "watch", "in_scope": g.InScope,
-			"first_seen_at": g.FirstSeenAt, "first_alive_at": g.FirstAliveAt,
-			"total": len(hosts), "truncated": false,
-		}
-		b, _ := json.Marshal(meta)
-		changes = append(changes, watchChange{
-			URL: g.Service.URL, ChangeType: "new_subdomain",
-			NewValue: g.Host, Severity: newHostSeverity(g.Service.StatusCode),
-			Metadata: string(b),
+		entries = append(entries, newHostMetadataEntry{
+			Host:     c.Host,
+			URL:      c.Service.URL,
+			Status:   c.Service.StatusCode,
+			Severity: newHostSeverity(c.Service.StatusCode),
+			Title:    c.Service.Title,
+			Server:   c.Service.Server,
 		})
 	}
-	if truncated > 0 {
-		all := make([]string, 0, truncated)
-		for _, g := range groups[capK:] {
-			for _, m := range members[g.Fingerprint] {
-				if h, ok := m["host"].(string); ok {
-					all = append(all, h)
-				}
-			}
-		}
-		b, _ := json.Marshal(map[string]any{
-			"hosts": all, "total": truncated, "truncated": true,
-		})
-		changes = append(changes, watchChange{
-			ChangeType: "new_subdomain", Severity: "info", Metadata: string(b),
-		})
+	sortNewHostEntries(entries)
+
+	total := len(entries)
+	allHosts := make([]string, total)
+	for i, e := range entries {
+		allHosts[i] = e.Host
+	}
+	storedEntries := entries
+	storedHosts := allHosts
+	truncated := false
+	if total > newHostMetadataCap {
+		storedEntries = entries[:newHostMetadataCap]
+		storedHosts = allHosts[:newHostMetadataCap]
+		truncated = true
 	}
 
-	// One transaction for every event and every marker. Out-of-scope hosts are
-	// marked announced too: they stay in the lifecycle but never reach the feed.
+	var watchChangeID string
+	var change watchChange
+	if total > 0 {
+		severity := highestNewHostSeverity(entries)
+		metaBytes, err := json.Marshal(map[string]any{
+			"source":    "watch",
+			"task_id":   taskID,
+			"total":     total,
+			"truncated": truncated,
+			"hosts":     storedHosts,
+			"entries":   storedEntries,
+		})
+		if err != nil {
+			s.logger.Warn("watch new-host: metadata marshal failed", "error", err)
+			metaBytes = []byte(`{"source":"watch"}`)
+		}
+		watchChangeID = uuid.New().String()
+		change = watchChange{
+			URL:        "",
+			ChangeType: "new_subdomain",
+			NewValue:   fmt.Sprintf("%d new host(s)", total),
+			Severity:   severity,
+			Metadata:   string(metaBytes),
+		}
+	}
+
+	// One transaction for the consolidated event and every marker. Out-of-scope
+	// hosts are marked announced too so they never re-trigger.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		s.logger.Warn("watch new-host: begin failed", "error", err)
 		return nil
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO watch_round_changes
-		(id,target_id,task_id,url,change_type,old_value,new_value,severity,metadata,detected_at)
-		VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`)
-	if err != nil {
-		s.logger.Warn("watch new-host: prepare failed", "error", err)
-		return nil
-	}
-	for _, c := range changes {
-		if _, err := stmt.ExecContext(ctx, uuid.New().String(), targetID, taskID, c.URL,
-			c.ChangeType, c.OldValue, c.NewValue, c.Severity, c.Metadata); err != nil {
-			_ = stmt.Close()
+	if total > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO watch_round_changes
+			(id,target_id,task_id,url,change_type,old_value,new_value,severity,metadata,detected_at)
+			VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`,
+			watchChangeID, targetID, taskID, change.URL, change.ChangeType,
+			change.OldValue, change.NewValue, change.Severity, change.Metadata); err != nil {
 			s.logger.Warn("watch new-host: insert failed", "error", err)
 			return nil
 		}
 	}
-	_ = stmt.Close()
 	const hostChunkSize = 500
 	for start := 0; start < len(candidates); start += hostChunkSize {
 		end := start + hostChunkSize
@@ -313,63 +311,177 @@ func (s *Scheduler) emitWatchNewHosts(ctx context.Context, taskID, targetID stri
 		s.logger.Warn("watch new-host: commit failed", "error", err)
 		return nil
 	}
+	if total == 0 {
+		return nil
+	}
+	changes := []watchChange{change}
 	if s.hub != nil {
 		s.hub.Broadcast("changes_written", map[string]any{"target_id": targetID, "count": len(changes)})
 	}
-	// One grouped alert per round. Out-of-scope hosts stay in the audit table
-	// but never reach the bell or Telegram.
-	notifyHosts := make([]string, 0, len(candidates))
-	for _, g := range groups {
-		for _, m := range members[g.Fingerprint] {
-			if host, ok := m["host"].(string); ok && !scanner.IsWildcardScopePattern(host) {
-				// Per-member scope wins over the fleet-level flag.
-				inScope, _ := m["in_scope"].(bool)
-				if inScope {
-					notifyHosts = append(notifyHosts, host)
-				}
-			}
-		}
-	}
-	// The quiet round still writes its audit rows above; it only suppresses the
+	// The quiet round still writes its audit row above; it only suppresses the
 	// bell, the notification_created broadcast and the Telegram new-host alert.
-	if len(notifyHosts) > 0 && !scanner.NotificationsQuiet(ctx, s.db, targetID) {
+	if !scanner.NotificationsQuiet(ctx, s.db, targetID) {
 		var domain string
 		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(TRIM(name),''), domain) FROM targets WHERE id=?`, targetID).Scan(&domain); err != nil {
 			s.logger.Warn("watch new-host: target display lookup failed", "target_id", targetID, "error", err)
 		}
-		summary := fmt.Sprintf("%d new host(s) up on %s", len(notifyHosts), domain)
-		previewHosts := notifyHosts
-		if len(previewHosts) > 500 {
-			previewHosts = previewHosts[:500]
+		summary := fmt.Sprintf("%d new host(s) on %s", total, domain)
+		previewHosts := storedHosts
+		previewEntries := storedEntries
+		if len(previewEntries) > newHostBellPreviewCap {
+			previewEntries = previewEntries[:newHostBellPreviewCap]
 		}
 		metaBytes, err := json.Marshal(map[string]any{
-			"source":  "watch",
-			"hosts":   previewHosts,
-			"total":   len(notifyHosts),
-			"task_id": taskID,
+			"source":    "watch",
+			"change_id": watchChangeID,
+			"task_id":   taskID,
+			"total":     total,
+			"truncated": truncated,
+			"hosts":     previewHosts,
+			"entries":   previewEntries,
 		})
 		if err != nil {
 			s.logger.Warn("watch new-host: notification metadata marshal failed", "error", err)
 			metaBytes = []byte(`{"source":"watch"}`)
 		}
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO notifications
-			(id,target_id,type,title,body,url,severity,is_read,metadata)
-			VALUES (?,?,?,?,?,?,?,0,?)`,
-			uuid.New().String(), targetID, "new_host", "New hosts up", summary,
-			"/targets/"+targetID, "info", string(metaBytes)); err != nil {
+			(id,target_id,type,title,body,url,severity,is_read,metadata,change_id,old_value,new_value)
+			VALUES (?,?,?,?,?,?,?,0,?,?,?,?)`,
+			uuid.New().String(), targetID, "new_host", "New hosts", summary,
+			"/targets/"+targetID, change.Severity, string(metaBytes), watchChangeID, "", summary); err != nil {
 			s.logger.Warn("watch new-host: notification insert failed", "target_id", targetID, "error", err)
 		} else if s.hub != nil {
 			s.hub.Broadcast("notification_created", map[string]any{
 				"target_id": targetID,
 				"type":      "new_host",
-				"severity":  "info",
+				"severity":  change.Severity,
+				"change_id": watchChangeID,
 			})
 		}
 		if s.notifier != nil {
-			s.notifier.NotifyNewHosts("newhost:"+taskID, summary, notifyHosts, targetID)
+			s.notifier.NotifyNewHosts("newhost:"+taskID, summary, allHosts, targetID)
 		}
 	}
 	return changes
+}
+
+// emitDeepNewHosts emits one consolidated new_host notification for every host
+// discovered during a deep scan, enriched with observed HTTP status codes after
+// http_probe completes.
+func (s *Scheduler) emitDeepNewHosts(ctx context.Context, taskID, targetID, domain string, beforeNames map[string]bool) {
+	rows, err := s.db.QueryContext(ctx, `SELECT subdomain FROM subdomains WHERE target_id=? AND COALESCE(catchall,0)=0`, targetID)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("deep new-host: subdomain query failed", "target_id", targetID, "error", err)
+		}
+		return
+	}
+	var newHosts []string
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			if s.logger != nil {
+				s.logger.Warn("deep new-host: subdomain scan failed", "target_id", targetID, "error", err)
+			}
+			return
+		}
+		if name == "" || beforeNames[name] || seen[name] || scanner.IsWildcardScopePattern(name) {
+			continue
+		}
+		seen[name] = true
+		newHosts = append(newHosts, name)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("deep new-host: subdomain rows error", "target_id", targetID, "error", err)
+		}
+		return
+	}
+	if len(newHosts) == 0 || scanner.NotificationsQuiet(ctx, s.db, targetID) {
+		return
+	}
+
+	svcByHost, svcErr := batchWatchHTTPServices(ctx, s.db, targetID)
+	if svcErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("deep new-host: http services query failed", "target_id", targetID, "error", svcErr)
+		}
+		svcByHost = map[string]watchHTTPSnapshot{}
+	}
+	entries := make([]newHostMetadataEntry, 0, len(newHosts))
+	for _, host := range newHosts {
+		svc := svcByHost[normalizeWatchedHost(host)]
+		entries = append(entries, newHostMetadataEntry{
+			Host:     host,
+			URL:      svc.URL,
+			Status:   svc.StatusCode,
+			Severity: newHostSeverity(svc.StatusCode),
+			Title:    svc.Title,
+			Server:   svc.Server,
+		})
+	}
+	sortNewHostEntries(entries)
+
+	total := len(entries)
+	allHosts := make([]string, total)
+	for i, e := range entries {
+		allHosts[i] = e.Host
+	}
+	storedEntries := entries
+	storedHosts := allHosts
+	truncated := false
+	if total > newHostMetadataCap {
+		storedEntries = entries[:newHostMetadataCap]
+		storedHosts = allHosts[:newHostMetadataCap]
+		truncated = true
+	}
+
+	display := domain
+	var targetDisplay string
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(TRIM(name),''), domain) FROM targets WHERE id=?`, targetID).Scan(&targetDisplay); err == nil && targetDisplay != "" {
+		display = targetDisplay
+	}
+	severity := highestNewHostSeverity(entries)
+	notifID := uuid.New().String()
+	body := fmt.Sprintf("%d new host(s) on %s", total, display)
+	metaBytes, err := json.Marshal(map[string]any{
+		"source":    "deep",
+		"change_id": notifID,
+		"task_id":   taskID,
+		"total":     total,
+		"truncated": truncated,
+		"hosts":     storedHosts,
+		"entries":   storedEntries,
+	})
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("deep new-host: notification metadata marshal failed", "target_id", targetID, "error", err)
+		}
+		metaBytes = []byte(`{"source":"deep"}`)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO notifications
+		(id,target_id,type,title,body,url,severity,is_read,metadata,change_id,old_value,new_value)
+		VALUES (?,?,?,?,?,?,?,0,?,?,?,?)`,
+		notifID, targetID, "new_host", "New hosts", body,
+		"/targets/"+targetID, severity, string(metaBytes), notifID, "", body); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("deep new-host: notification insert failed", "target_id", targetID, "error", err)
+		}
+		return
+	}
+	s.broadcastAndScore("notification_created", map[string]any{
+		"target_id": targetID,
+		"type":      "new_host",
+		"severity":  severity,
+		"change_id": notifID,
+		"old_value": "",
+		"new_value": body,
+		"url":       "/targets/" + targetID,
+		"hosts":     allHosts,
+	})
 }
 
 func (s *Scheduler) baselineWatchHosts(ctx context.Context, targetID string) {
@@ -481,51 +593,9 @@ func watchHTTPServiceForHost(ctx context.Context, db *database.DB, targetID, hos
 	return watchHTTPSnapshot{}
 }
 
-func watchTechList(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if v := strings.TrimSpace(p); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func scoreWatchCandidate(svc watchHTTPSnapshot, inScope bool) int {
-	score := 0
-	if svc.StatusCode >= 200 && svc.StatusCode < 300 {
-		score += 4
-	} else if svc.StatusCode > 0 {
-		score++
-	}
-	if strings.TrimSpace(svc.Title) != "" {
-		score += 2
-	}
-	if strings.TrimSpace(svc.Server) != "" {
-		score++
-	}
-	if strings.TrimSpace(svc.Technologies) != "" {
-		score++
-	}
-	if inScope {
-		score += 2
-	}
-	return score
-}
-
 func newHostSeverity(status int) string {
 	if status >= 200 && status < 300 {
 		return "medium"
 	}
 	return "low"
-}
-
-func watchFingerprint(svc watchHTTPSnapshot) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s", svc.StatusCode, svc.Title,
-		len(svc.Title), svc.Server)))
-	return hex.EncodeToString(sum[:])
 }

@@ -402,6 +402,15 @@ export interface VulnFinding {
 export type ChangeCategory =
   | 'http' | 'scripts' | 'security' | 'tech' | 'headers' | 'assets' | 'alerts'
 
+export interface NewHostEntry {
+  host: string
+  url?: string
+  status?: number
+  severity: string
+  title?: string
+  server?: string
+}
+
 export interface ChangeEntry {
   id: string
   // bounty holds program-scope rows written by the bounty feed (read-only).

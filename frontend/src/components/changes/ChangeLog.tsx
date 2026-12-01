@@ -3,12 +3,12 @@ import { Link } from 'react-router-dom'
 import { bounty, changes, targets as targetsApi, watchApi } from '../../lib/api'
 import type { ChangeEntry, Target, WatchRound } from '../../types'
 import { Badge, Button, CopyButton, Drawer, Empty, SkeletonRows } from '../ui'
-import { cn, safeHref, timeAgo } from '../../lib/utils'
+import { cn, safeHref, statusCodeColor, timeAgo } from '../../lib/utils'
 import { ws } from '../../lib/websocket'
 import { notifyNotificationsChanged } from '../../lib/notifications'
 import {
-  CHANGE_TABS, changeBadgeVariant, changeHosts, isScopeEvent,
-  scopeEventSummary, type ChangeTabFilter,
+  CHANGE_TABS, changeBadgeVariant, isNewHostChangeType, isScopeEvent,
+  scopeEventSummary, summarizeNewHosts, type ChangeTabFilter,
 } from './changesModel'
 import InlineChangeDiff from './InlineChangeDiff'
 import ScopeEventView from './ScopeEventView'
@@ -31,6 +31,7 @@ function isDiffableItem(item: ChangeEntry): boolean {
 type LoadMode = 'initial' | 'refresh'
 
 const PAGE = 200
+const INLINE_NEW_HOSTS_LIMIT = 10
 
 const TIME_FILTERS = [
   { id: '0', label: 'All time' },
@@ -76,7 +77,8 @@ const FIELD_LABELS: Record<string, string> = {
   js_change: 'JavaScript',
   css_change: 'Stylesheet',
   tech_change: 'Technologies',
-  new_subdomain: 'New host',
+  new_subdomain: 'New hosts',
+  new_host: 'New hosts',
   subdomain_removed: 'Host removed',
   host_status_change: 'Host status',
   scope_added: 'Scope added',
@@ -167,12 +169,18 @@ interface ChangeCard {
   items: ChangeEntry[]
 }
 
-// One card per host per scan. task_id identifies a watch round; rows without
-// one use the exact timestamp, which groups rows written by the same pass.
+// One card per host per scan. For new_subdomain / new_host rows with a task_id,
+// group by target + task_id so legacy split fingerprint rows from one scan
+// consolidate into a single card.
 function groupIntoCards(rows: ChangeEntry[]): ChangeCard[] {
   const map = new Map<string, ChangeCard>()
   for (const r of rows) {
-    const key = `${r.target_id}\u0000${r.url}\u0000${r.task_id || r.detected_at}`
+    const isNewHost = isNewHostChangeType(r.change_type)
+    const key = isNewHost && r.task_id
+      ? `${r.target_id}\u0000new_hosts\u0000${r.task_id}`
+      : isNewHost
+        ? `${r.target_id}\u0000new_hosts\u0000${r.url}\u0000${r.detected_at}`
+        : `${r.target_id}\u0000${r.url}\u0000${r.task_id || r.detected_at}`
     let card = map.get(key)
     if (!card) {
       card = {
@@ -189,56 +197,91 @@ function groupIntoCards(rows: ChangeEntry[]): ChangeCard[] {
   return [...map.values()].sort((a, b) => b.detected_at.localeCompare(a.detected_at))
 }
 
+function HostStatusBadge({ status }: { status?: number }) {
+  const valid = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+  return (
+    <span
+      className={cn(
+        'w-12 shrink-0 rounded border border-border px-1.5 py-0.5 text-center font-mono text-[10px] tabular-nums',
+        valid ? statusCodeColor(status!) : 'text-text-muted',
+      )}
+    >
+      {valid ? status : 'DNS'}
+    </span>
+  )
+}
+
+function CopyAllHostsButton({ hosts }: { hosts: string[] }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void navigator.clipboard?.writeText(hosts.join('\n')).then(() => {
+          setCopied(true)
+          setTimeout(() => setCopied(false), 2000)
+        }).catch(() => {})
+      }}
+      className="shrink-0 rounded border border-border px-2 py-0.5 text-[10px] text-text-muted transition-colors hover:text-text-primary"
+    >
+      {copied ? 'Copied' : 'Copy all'}
+    </button>
+  )
+}
+
 function NewHostsSection({ items }: { items: ChangeEntry[] }) {
-  const sections = items
-    .map(item => ({ hosts: changeHosts(item), meta: item.metadata }))
-    .filter(g => Array.isArray(g.hosts) && g.hosts.length > 0)
-  if (sections.length === 0) return null
-  const shown: string[] = []
-  let total = 0
-  let truncated = false
-  for (const g of sections) {
-    const hosts = g.hosts as string[]
-    shown.push(...hosts)
-    total += typeof g.meta?.total === 'number' ? g.meta.total : hosts.length
-    if (g.meta?.truncated === true) truncated = true
-  }
+  const { entries, total, truncated } = summarizeNewHosts(items)
+  if (entries.length === 0) return null
   return (
     <div className="mt-4 rounded-lg border border-accent/25 bg-accent/[.06] p-3">
-      <p className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">
-        {total} new subdomain(s)
-      </p>
-      <div className="mt-2 max-h-64 space-y-1 overflow-y-auto font-mono text-xs text-text-primary">
-        {sections.map((g, gi) => (
-          <div key={gi}>
-            {(typeof g.meta?.status === 'number' || typeof g.meta?.in_scope === 'boolean' || !!g.meta?.server) && (
-              <div className="mb-0.5 text-[10px] text-text-muted">
-                {typeof g.meta?.status === 'number' && <span>HTTP {g.meta.status} </span>}
-                {!!g.meta?.server && <span>{String(g.meta.server)} </span>}
-                {g.meta?.in_scope === true && <span className="text-accent">· in scope</span>}
-                {g.meta?.in_scope === false && <span>· out of scope</span>}
-              </div>
-            )}
-            {Array.isArray(g.meta?.members) && g.meta.members.length > 0 ? (
-              (g.meta.members as { host?: string; in_scope?: boolean }[]).map((m, i) => (
-                <div key={`${m.host}-${gi}-${i}`} className="break-all">
-                  {m.host}
-                  {typeof m.in_scope === 'boolean' && (
-                    <span className={m.in_scope ? 'ml-1 text-accent' : 'ml-1 text-text-muted'}>
-                      {m.in_scope ? '· in scope' : '· out of scope'}
-                    </span>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">
+          {total} new host(s)
+        </p>
+        <CopyAllHostsButton hosts={entries.map(e => e.host)} />
+      </div>
+      <div className="mt-2 max-h-72 divide-y divide-white/[.06] overflow-y-auto">
+        {entries.map(entry => {
+          const rawUrl = (entry.url || '').trim()
+          const entryHref = /^https?:\/\//i.test(rawUrl) ? safeHref(rawUrl) : undefined
+          const metaLine = [entry.title, entry.server].filter(Boolean).join(' · ')
+          return (
+            <div key={entry.host} className="py-1.5 first:pt-0 last:pb-0">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2.5 text-xs">
+                <div className="min-w-0 truncate font-mono">
+                  {entryHref ? (
+                    <a
+                      href={entryHref}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-accent hover:underline"
+                      title={entry.url}
+                    >
+                      {entry.host}
+                    </a>
+                  ) : (
+                    <span className="text-text-primary" title={entry.host}>{entry.host}</span>
                   )}
                 </div>
-              ))
-            ) : (
-              (g.hosts as string[]).map((h, i) => <div key={`${h}-${gi}-${i}`} className="break-all">{h}</div>)
-            )}
-          </div>
-        ))}
+                <HostStatusBadge status={entry.status} />
+                <div className="flex w-16 justify-end">
+                  <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })}>
+                    {entry.severity}
+                  </Badge>
+                </div>
+              </div>
+              {metaLine && (
+                <p className="mt-0.5 truncate text-[10px] text-text-muted" title={metaLine}>
+                  {metaLine}
+                </p>
+              )}
+            </div>
+          )
+        })}
       </div>
       {truncated && (
         <p className="mt-2 text-[10px] text-text-muted">
-          Showing first {shown.length} of {total} stored host names.
+          Showing first {entries.length} of {total} stored host names.
         </p>
       )}
     </div>
@@ -283,7 +326,8 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
   const [selectedTargetId, setSelectedTargetId] = useState('')
   const [selectedTaskId, setSelectedTaskId] = useState('')
   const [hideSeen, setHideSeen] = useState(false)
-  const [viewMode, setViewMode] = useState<'signals' | 'all'>('signals')
+  const [viewMode, setViewMode] = useState<'signals' | 'all'>('all')
+  const [expandedHostCards, setExpandedHostCards] = useState<Set<string>>(() => new Set())
   const [activeEventId, setActiveEventId] = useState(initialEventId || '')
   const [rows, setRows] = useState<ChangeEntry[]>([])
   const [rounds, setRounds] = useState<WatchRound[]>([])
@@ -518,6 +562,12 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
   }
 
   const selectDailySignals = () => {
+    if (activeEventId) {
+      handledEventRef.current = ''
+      setActiveEventId('')
+      setDetail(null)
+      onClearEventId?.()
+    }
     setViewMode('signals')
     setTabFilter('all')
     setQ('')
@@ -593,11 +643,11 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
       {/* Row 1: Primary bar */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="segmented-control" role="group" aria-label="Feed mode">
-          <button type="button" onClick={selectDailySignals} className={cn(isSignalsActive && 'active')}>
-            Daily signals
-          </button>
           <button type="button" onClick={() => setViewMode('all')} className={cn(!isSignalsActive && 'active')}>
             All history
+          </button>
+          <button type="button" onClick={selectDailySignals} className={cn(isSignalsActive && 'active')}>
+            Daily signals
           </button>
         </div>
         <input
@@ -873,6 +923,109 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
           <Empty message={hideSeen ? 'All changes are marked as seen.' : 'No changes recorded yet.'} />
         ) : (
           cards.map(card => {
+            const isNewHostCard = card.items.length > 0 && card.items.every(i => isNewHostChangeType(i.change_type))
+            const hostSummary = isNewHostCard ? summarizeNewHosts(card.items) : null
+            if (hostSummary && hostSummary.entries.length > 0) {
+              const isExpanded = expandedHostCards.has(card.key)
+              const visibleEntries = isExpanded
+                ? hostSummary.entries
+                : hostSummary.entries.slice(0, INLINE_NEW_HOSTS_LIMIT)
+              return (
+                <div
+                  key={card.key}
+                  className={cn('border-b border-white/[.05] px-3 py-3 last:border-0', card.seen && 'opacity-40')}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="shrink-0 text-[10px] tabular-nums text-text-muted">{fmtDate(card.detected_at)}</span>
+                    <SourceBadge source={card.source} />
+                    {!targetId && (
+                      <span className="max-w-[160px] shrink-0 truncate text-xs text-text-primary" title={card.target_name || card.target_id}>
+                        {card.target_name || card.target_id || '—'}
+                      </span>
+                    )}
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-text-muted">
+                      {fieldLabel(card.items[0].change_type)}
+                    </span>
+                    <span className="text-[10px] tabular-nums text-text-muted">({hostSummary.total})</span>
+                    <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                      <CopyAllHostsButton hosts={hostSummary.entries.map(e => e.host)} />
+                      <button
+                        type="button"
+                        onClick={() => void toggleCardSeen(card)}
+                        className="shrink-0 rounded border border-border px-2 py-0.5 text-[10px] text-text-muted hover:text-text-primary"
+                      >
+                        {card.seen ? 'unmark' : 'mark'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-2 divide-y divide-white/[.04] rounded-lg border border-white/[.05] bg-black/15">
+                    {visibleEntries.map(entry => {
+                      const rawUrl = (entry.url || '').trim()
+                      const entryHref = /^https?:\/\//i.test(rawUrl) ? safeHref(rawUrl) : undefined
+                      return (
+                        <div
+                          key={entry.host}
+                          className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 px-2.5 py-1.5 text-xs"
+                        >
+                          <div className="min-w-0 truncate font-mono">
+                            {entryHref ? (
+                              <a
+                                href={entryHref}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-accent hover:underline"
+                                title={entry.url}
+                              >
+                                {entry.host}
+                              </a>
+                            ) : (
+                              <span className="text-text-primary" title={entry.host}>{entry.host}</span>
+                            )}
+                          </div>
+                          <HostStatusBadge status={entry.status} />
+                          <div className="flex w-16 justify-end">
+                            <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })}>
+                              {entry.severity}
+                            </Badge>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {hostSummary.entries.length > INLINE_NEW_HOSTS_LIMIT && (
+                    <div className="mt-1.5 flex items-center gap-2 pl-1">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedHostCards(prev => {
+                          const next = new Set(prev)
+                          if (next.has(card.key)) next.delete(card.key)
+                          else next.add(card.key)
+                          return next
+                        })}
+                        className="text-[11px] text-accent hover:underline"
+                      >
+                        {isExpanded ? 'Show fewer' : `Show all ${hostSummary.entries.length} hosts`}
+                      </button>
+                      {isExpanded && hostSummary.truncated && (
+                        <span className="text-[10px] text-text-muted">
+                          Showing first {hostSummary.entries.length} of {hostSummary.total}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mt-2 flex items-center gap-3 pl-1 text-[10px] text-text-muted">
+                    <button type="button" onClick={() => setDetail(card)} className="text-accent hover:underline">
+                      Details
+                    </button>
+                    <span className="tabular-nums">{hostSummary.total} host(s)</span>
+                  </div>
+                </div>
+              )
+            }
+
             const href = safeHref(card.url)
             return (
               <div
@@ -917,25 +1070,12 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
                     if (isScopeEvent(item)) {
                       return <ScopeEventView key={`${item.id}-${i}`} item={item} variant="card" programName={item.program_id ? programNames[item.program_id] : undefined} />
                     }
-                    const hosts = changeHosts(item)
                     return (
                       <div key={`${item.id}-${i}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
                         <span className="w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wide text-text-muted">
                           {fieldLabel(item.change_type)}
                         </span>
-                        {hosts && hosts.length > 0 ? (
-                          <span className="flex flex-wrap items-center gap-1">
-                            {hosts.slice(0, 5).map(host => (
-                              <span key={host} className="rounded border border-border px-1 font-mono text-[10px] text-text-primary">{host}</span>
-                            ))}
-                            {hosts.length > 5 && <button type="button" onClick={() => setDetail(card)} className="text-[10px] text-accent hover:underline">+{hosts.length - 5} more</button>}
-                            <CopyButton text={hosts.join('\n')} />
-                            {typeof item.metadata?.status === 'number' && <Badge variant="info">HTTP {item.metadata.status}</Badge>}
-                            {item.metadata?.in_scope === true && <Badge variant="low">in scope</Badge>}
-                          </span>
-                        ) : (
-                          <InlineChangeDiff oldValue={item.old_value} newValue={item.new_value} changeType={item.change_type} oldStatus={item.old_status} newStatus={item.new_status} />
-                        )}
+                        <InlineChangeDiff oldValue={item.old_value} newValue={item.new_value} changeType={item.change_type} oldStatus={item.old_status} newStatus={item.new_status} />
                         <Badge variant={changeBadgeVariant(item)}>{item.severity}</Badge>
                         {isDiffableItem(item) && (
                           <button
@@ -986,7 +1126,11 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
             ? scopeEventSummary(detail.items[0], programNames[detail.items[0]?.program_id || ''])
             : fieldLabel(detail.items[0]?.change_type || '')
         ) : undefined}
-        subtitle={detail ? (detail.url || detail.target_name) : undefined}
+        subtitle={detail ? (
+          detail.items.length > 0 && detail.items.every(i => isNewHostChangeType(i.change_type))
+            ? (detail.target_name || detail.target_id)
+            : (detail.url || detail.target_name)
+        ) : undefined}
         footer={detail ? (
           <div className="flex items-center gap-3">
             {detail.target_id && (

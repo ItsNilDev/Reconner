@@ -2484,3 +2484,89 @@ func TestReconcileProjectSuppressesNotificationsDuringQuietRun(t *testing.T) {
 		t.Fatalf("normal run emitted notifications=%d broadcasts=%d, want 1/1", n, broadcasts)
 	}
 }
+
+func TestPathWildcardClassificationAndBaselineRevisionFiltering(t *testing.T) {
+	svc, db := testCatalog(t)
+	ctx := context.Background()
+
+	p := Program{
+		Provider:   "bugcrowd",
+		ExternalID: "glassdoor-path-wild",
+		Handle:     "glassdoor",
+		Name:       "Glassdoor",
+		Status:     "live",
+		Assets: []Asset{
+			{ExternalID: "gd-api", Identifier: "https://api.fishbowlapp.com/*", AssetType: "api", Category: "api", InScope: true, EligibleSubmission: true, EligibleBounty: true, Active: true},
+			{ExternalID: "gd-sal", Identifier: "https://www.glassdoor.com/Salaries/*", AssetType: "website", Category: "website", InScope: true, EligibleSubmission: true, EligibleBounty: true, Active: true},
+			{ExternalID: "gd-sub-wild", Identifier: "https://*.glassdoor.test/*", AssetType: "website", Category: "website", InScope: true, EligibleSubmission: true, EligibleBounty: true, Active: true},
+			{ExternalID: "gd-oos", Identifier: "Glassdoor Blog", AssetType: "other", Category: "other", InScope: false, EligibleSubmission: false, EligibleBounty: false, Active: true},
+		},
+	}
+	storeTestProgram(t, svc, &p)
+
+	if p.WildcardCount != 1 {
+		t.Fatalf("WildcardCount = %d, want 1 (only https://*.glassdoor.test/*)", p.WildcardCount)
+	}
+	for _, tc := range []struct {
+		ident        string
+		wantType     string
+		wantWildcard int
+	}{
+		{"https://api.fishbowlapp.com/*", "api", 0},
+		{"https://www.glassdoor.com/Salaries/*", "url", 0},
+		{"https://*.glassdoor.test/*", "wildcard", 1},
+	} {
+		var assetType string
+		var isWildcard int
+		if err := db.QueryRow(`SELECT asset_type, is_wildcard FROM bounty_program_assets WHERE program_id=? AND identifier=?`, p.ID, tc.ident).Scan(&assetType, &isWildcard); err != nil {
+			t.Fatalf("query %s: %v", tc.ident, err)
+		}
+		if assetType != tc.wantType || isWildcard != tc.wantWildcard {
+			t.Fatalf("%s: asset_type=%q is_wildcard=%d, want %q/%d", tc.ident, assetType, isWildcard, tc.wantType, tc.wantWildcard)
+		}
+	}
+	// Explicit provider "wildcard" on a path-only wildcard URL must not become a subdomain wildcard.
+	if got := normalizeAssetType("hackerone", "WILDCARD", "https://api.fishbowlapp.com/*"); got != "url" {
+		t.Fatalf("normalizeAssetType(WILDCARD, https://api.fishbowlapp.com/*) = %q, want url", got)
+	}
+
+	// Baseline revision must exclude out-of-scope assets and decode booleans as true.
+	revs, err := svc.ListProgramHistory(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 1 {
+		t.Fatalf("baseline revisions = %d, want 1", len(revs))
+	}
+	if revs[0].AddedCount != 3 || len(revs[0].Items) != 3 {
+		t.Fatalf("baseline revision added_count=%d items=%+v, want 3 active in-scope items (excluding OOS)", revs[0].AddedCount, revs[0].Items)
+	}
+	for _, item := range revs[0].Items {
+		if !item.InScope || !item.EligibleSubmission || !item.EligibleBounty {
+			t.Fatalf("baseline item flags = %+v, want all true", item)
+		}
+	}
+
+	// Legacy numeric 0/1 flags in diff_json must still decode accurately via scanProgramRevisions.
+	legacyJSON := `[{"kind":"added","identifier":"https://www.glassdoor.com/Salaries/*","asset_type":"url","in_scope":1,"eligible_submission":1,"eligible_bounty":1},{"kind":"added","identifier":"https://free.glassdoor.com/*","asset_type":"url","in_scope":1,"eligible_submission":1,"eligible_bounty":0}]`
+	if _, err := db.Exec(`INSERT INTO bounty_program_revisions(id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source,recorded_at)
+		VALUES('rev-legacy-int',?,'h-legacy','',2,0,0,?,'baseline',datetime('now','+1 minute'))`, p.ID, legacyJSON); err != nil {
+		t.Fatal(err)
+	}
+	revs, err = svc.ListProgramHistory(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) < 1 || revs[0].ID != "rev-legacy-int" {
+		t.Fatalf("expected legacy revision first, got %+v", revs)
+	}
+	if len(revs[0].Items) != 2 {
+		t.Fatalf("legacy items count = %d, want 2", len(revs[0].Items))
+	}
+	if !revs[0].Items[0].InScope || !revs[0].Items[0].EligibleSubmission || !revs[0].Items[0].EligibleBounty {
+		t.Fatalf("legacy item[0] = %+v, want all flags true", revs[0].Items[0])
+	}
+	if !revs[0].Items[1].InScope || !revs[0].Items[1].EligibleSubmission || revs[0].Items[1].EligibleBounty {
+		t.Fatalf("legacy item[1] = %+v, want in_scope=true eligible_submission=true eligible_bounty=false", revs[0].Items[1])
+	}
+}

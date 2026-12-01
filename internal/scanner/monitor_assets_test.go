@@ -91,3 +91,30 @@ func TestMonitorProjectAssetsStillMonitorsWebAssets(t *testing.T) {
 		t.Fatal("web asset was never fetched — the kind filter is too broad")
 	}
 }
+
+func TestMonitorAssetURLStripsPathWildcardGlobs(t *testing.T) {
+	cases := []struct {
+		value     string
+		assetType string
+		want      string
+	}{
+		{"https://api.fishbowlapp.com/*", "api", "https://api.fishbowlapp.com/"},
+		{"https://api.fishbowlapp.com/**", "api", "https://api.fishbowlapp.com/"},
+		{"https://www.glassdoor.com/Salaries/*", "url", "https://www.glassdoor.com/Salaries/"},
+		{"https://www.glassdoor.com/Salaries/**", "url", "https://www.glassdoor.com/Salaries/"},
+		{"api.fishbowlapp.com/*", "domain", "https://api.fishbowlapp.com/"},
+		{"https://*.example.com/*", "url", ""},
+		{"*.example.com", "domain", ""},
+		{"*.example.com", "wildcard", ""},
+	}
+	for _, tc := range cases {
+		if got := monitorAssetURL(tc.value, tc.assetType); got != tc.want {
+			t.Errorf("monitorAssetURL(%q,%q) = %q, want %q", tc.value, tc.assetType, got, tc.want)
+		}
+	}
+
+	cands := monitorAssetCandidates("api.fishbowlapp.com/*", "domain", "")
+	if len(cands) != 2 || cands[0] != "https://api.fishbowlapp.com/" || cands[1] != "http://api.fishbowlapp.com/" {
+		t.Fatalf("monitorAssetCandidates(api.fishbowlapp.com/*) = %v, want https/http without '*'", cands)
+	}
+}

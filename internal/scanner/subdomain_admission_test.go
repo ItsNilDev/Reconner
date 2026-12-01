@@ -338,7 +338,7 @@ func TestFilterWatchScopeCandidatesStrictWatchScope(t *testing.T) {
 
 	found := map[string]bool{
 		"api.example.com":     true, // allowed by *.example.com
-		"example.com":         true, // apex of wildcard: dropped
+		"example.com":         true, // apex of *.example.com: kept
 		"exact.test":          true, // exact match: kept
 		"sub.exact.test":      true, // descendant of exact-only: dropped
 		"blocked.example.com": true, // excluded by exclude_scope: dropped
@@ -346,13 +346,12 @@ func TestFilterWatchScopeCandidatesStrictWatchScope(t *testing.T) {
 	}
 	var mu sync.Mutex
 	dropped := filterWatchScopeCandidates(ctx, found, &mu)
-	if dropped != 4 {
-		t.Fatalf("dropped = %d, want 4 (remaining=%v)", dropped, found)
+	if dropped != 3 {
+		t.Fatalf("dropped = %d, want 3 (remaining=%v)", dropped, found)
 	}
-	if len(found) != 2 || !found["api.example.com"] || !found["exact.test"] {
-		t.Fatalf("remaining candidates = %v, want api.example.com and exact.test", found)
+	if len(found) != 3 || !found["api.example.com"] || !found["example.com"] || !found["exact.test"] {
+		t.Fatalf("remaining candidates = %v, want api.example.com, example.com, and exact.test", found)
 	}
-
 	// Non-watch mode leaves candidates untouched.
 	nonWatchFound := map[string]bool{"other.org": true}
 	if d := filterWatchScopeCandidates(WithStrictWatchScope(context.Background(), entries), nonWatchFound, &mu); d != 0 || !nonWatchFound["other.org"] {

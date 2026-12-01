@@ -4,8 +4,10 @@ import { ws } from '../../lib/websocket'
 import { useUIStore } from '../../store/ui'
 import { notifications as notifApi, targets as targetsApi, type Notification } from '../../lib/api'
 import type { Target } from '../../types'
-import { cn, timeAgo, useDebouncedValue } from '../../lib/utils'
+import { cn, statusCodeColor, timeAgo, useDebouncedValue } from '../../lib/utils'
 import { sevDot, openNotification, onNotificationsChanged, notifyNotificationsChanged } from '../../lib/notifications'
+import { Badge } from '../ui'
+import { changeBadgeVariant, extractHostEntriesFromMeta } from '../changes/changesModel'
 import { useUpdateCenter } from './UpdateCenter'
 
 // Static labels for top-level route segments; `/targets/:id` resolves to the
@@ -338,18 +340,44 @@ export const TopBar = () => {
                   )}
                   {items.length === 0 && !updateVisible ? (
                     <p className="text-xs text-text-muted text-center py-8">No notifications yet.</p>
-                  ) : items.map(n => (
-                    <button key={n.id} onClick={() => openNotif(n)}
-                      className={cn('w-full text-left px-4 py-2.5 border-b border-border/60 hover:bg-white/[.04] transition-colors flex gap-2.5',
-                        !n.is_read && 'bg-accent/[.05]')}>
-                      <span className={cn('mt-1.5 w-2 h-2 rounded-full shrink-0', sevDot[n.severity] || 'bg-accent')} />
-                      <span className="min-w-0 flex-1">
-                        <span className="block text-xs font-semibold text-text-primary truncate">{n.title}</span>
-                        {n.body && <span className="block text-[11px] text-text-secondary break-words line-clamp-2">{n.body}</span>}
-                        <span className="block text-[10px] text-text-muted mt-0.5">{timeAgo(n.created_at)}</span>
-                      </span>
-                    </button>
-                  ))}
+                  ) : items.map(n => {
+                    const hostPreview = n.type === 'new_host'
+                      ? extractHostEntriesFromMeta(n.metadata, n.severity)
+                      : null
+                    return (
+                      <button key={n.id} onClick={() => openNotif(n)}
+                        className={cn('w-full text-left px-4 py-2.5 border-b border-border/60 hover:bg-white/[.04] transition-colors flex gap-2.5',
+                          !n.is_read && 'bg-accent/[.05]')}>
+                        <span className={cn('mt-1.5 w-2 h-2 rounded-full shrink-0', sevDot[n.severity] || 'bg-accent')} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-semibold text-text-primary truncate">{n.title}</span>
+                          {n.body && <span className="block text-[11px] text-text-secondary break-words line-clamp-2">{n.body}</span>}
+                          {hostPreview && hostPreview.entries.length > 0 && (
+                            <span className="mt-1.5 block space-y-1">
+                              {hostPreview.entries.slice(0, 4).map(entry => {
+                                const hasStatus = typeof entry.status === 'number' && Number.isInteger(entry.status) && entry.status >= 100 && entry.status <= 599
+                                return (
+                                  <span key={entry.host} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 text-[10px]">
+                                    <span className="truncate font-mono text-text-primary" title={entry.host}>{entry.host}</span>
+                                    <span className={cn('font-mono tabular-nums', hasStatus ? statusCodeColor(entry.status!) : 'text-text-muted')}>
+                                      {hasStatus ? entry.status : 'DNS'}
+                                    </span>
+                                    <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })} className="!px-1 !py-0 !text-[9px]">
+                                      {entry.severity}
+                                    </Badge>
+                                  </span>
+                                )
+                              })}
+                              {hostPreview.total > 4 && (
+                                <span className="block text-[10px] text-accent">+{hostPreview.total - 4} more</span>
+                              )}
+                            </span>
+                          )}
+                          <span className="block text-[10px] text-text-muted mt-0.5">{timeAgo(n.created_at)}</span>
+                        </span>
+                      </button>
+                    )
+                  })}
                 </div>
                 <div className="shrink-0 border-t border-border bg-surface-2">
                   <Link to="/changes" onClick={() => setOpen(false)}

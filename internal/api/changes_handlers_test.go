@@ -993,6 +993,10 @@ func TestChangesDefaultViewSQLAndFiltering(t *testing.T) {
 			VALUES ('se-rem','t1','p1','removed','old.one.example','2026-06-01 00:00:06')`, nil},
 		{`INSERT INTO notifications (id,target_id,type,title,body,metadata,created_at)
 			VALUES ('n-host-deep','t1','new_host','New host','deep.one.example','{"source":"monitor"}','2026-06-01 00:00:07')`, nil},
+		{`INSERT INTO watch_round_changes (id,target_id,task_id,url,change_type,old_value,new_value,severity,old_status,new_status,detected_at)
+			VALUES ('wc-tech','t1','r1','https://tech.one.example','tech_change','nginx','cloudflare','low',0,0,'2026-06-01 00:00:07')`, nil},
+		{`INSERT INTO monitoring_changes (id,target_id,url,change_type,old_value,new_value,severity,old_status,new_status,detected_at)
+			VALUES ('mc-tech','t1','https://mtech.one.example','tech_change','react','vue','low',0,0,'2026-06-01 00:00:07')`, nil},
 		// Excluded from default_view on t1:
 		{`INSERT INTO monitoring_changes (id,target_id,url,change_type,old_value,new_value,severity,old_status,new_status,detected_at)
 			VALUES ('mc-same','t1','https://c.one.example','http_change','status=200 title=Old','status=200 title=New','low',200,200,'2026-06-01 00:00:08')`, nil},
@@ -1023,7 +1027,7 @@ func TestChangesDefaultViewSQLAndFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := idsOf(env.Data)
-	wantGlobal := []string{"wc-sub", "wc-status", "mc-http", "mc-page", "se-add", "se-rem", "n-host-deep", "wc-t2"}
+	wantGlobal := []string{"wc-sub", "wc-status", "mc-http", "mc-page", "se-add", "se-rem", "n-host-deep", "wc-tech", "mc-tech", "wc-t2"}
 	if len(got) != len(wantGlobal) || env.Total != len(wantGlobal) {
 		t.Fatalf("global default_view ids=%v total=%d, want %v", got, env.Total, wantGlobal)
 	}
@@ -1082,7 +1086,7 @@ func TestChangesDefaultViewSQLAndFiltering(t *testing.T) {
 	for _, row := range envAfter.Data {
 		seenByID[row.ID] = row.Seen
 	}
-	if !seenByID["mc-http"] || !seenByID["wc-status"] || !seenByID["n-host-deep"] {
+	if !seenByID["mc-http"] || !seenByID["wc-status"] || !seenByID["n-host-deep"] || !seenByID["wc-tech"] || !seenByID["mc-tech"] {
 		t.Errorf("expected t1 default_view rows marked seen: %v", seenByID)
 	}
 	if seenByID["mc-same"] || seenByID["mc-js"] || seenByID["wc-t2"] || seenByID["n-alert"] {
@@ -1502,6 +1506,7 @@ func TestChangesVirtualCategoriesStatusTitleContentAndPrefixParsing(t *testing.T
 				"wc-status-flip":      true,
 				"mc-http-both":        true,
 				"mc-http-status-only": true,
+				"mc-tech":             true,
 			},
 		},
 		{

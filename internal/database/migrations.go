@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -264,8 +265,14 @@ func RunMigrations(db *DB) error {
 	if err := backfillManagedScope(db); err != nil {
 		return fmt.Errorf("managed scope migration failed: %w", err)
 	}
+	if err := repairPathWildcardAssets(db); err != nil {
+		return fmt.Errorf("path wildcard asset repair migration failed: %w", err)
+	}
 	if err := backfillBountyProgramRevisions(db); err != nil {
 		return fmt.Errorf("program revision backfill failed: %w", err)
+	}
+	if err := repairBountyProgramRevisions(db); err != nil {
+		return fmt.Errorf("program revision repair migration failed: %w", err)
 	}
 	if err := cleanupWatchScopeAssets(db); err != nil {
 		return fmt.Errorf("watch scope asset cleanup failed: %w", err)
@@ -2504,14 +2511,260 @@ func backfillBountyProgramRevisions(db *DB) error {
 		SELECT lower(hex(randomblob(16))), p.id, COALESCE(p.scope_hash,''), '',
 			COUNT(*), 0, 0, COALESCE(json_group_array(json_object(
 				'kind','added','identifier',a.identifier,'asset_type',a.asset_type,
-				'in_scope',a.in_scope,'eligible_submission',a.eligible_submission,
-				'eligible_bounty',a.eligible_bounty)),'[]'), 'baseline', CURRENT_TIMESTAMP
+				'in_scope',json(CASE WHEN a.in_scope=1 THEN 'true' ELSE 'false' END),
+				'eligible_submission',json(CASE WHEN a.eligible_submission=1 THEN 'true' ELSE 'false' END),
+				'eligible_bounty',json(CASE WHEN a.eligible_bounty=1 THEN 'true' ELSE 'false' END))),'[]'), 'baseline', CURRENT_TIMESTAMP
 		FROM bounty_programs p
-		JOIN bounty_program_assets a ON a.program_id=p.id AND a.active=1
+		JOIN bounty_program_assets a ON a.program_id=p.id AND a.active=1 AND a.in_scope=1 AND a.eligible_submission=1
 		WHERE COALESCE(p.scope_hash,'') <> ''
 		  AND NOT EXISTS (SELECT 1 FROM bounty_program_revisions r WHERE r.program_id=p.id)
 		GROUP BY p.id`)
 	return err
+}
+
+// isPathOnlyWildcardURL reports whether raw carries a path wildcard ("/*")
+// without a subdomain wildcard ("*.") in its hostname.
+func isPathOnlyWildcardURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "/*") {
+		return false
+	}
+	var host string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		host = u.Hostname()
+	} else {
+		i := strings.Index(raw, "/")
+		if i <= 0 {
+			return false
+		}
+		host = raw[:i]
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || strings.Contains(host, "*") {
+		return false
+	}
+	return true
+}
+
+func repairedPathWildcardAssetType(identifier, category string) string {
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if strings.Contains(cat, "api") {
+		return "api"
+	}
+	lowerID := strings.ToLower(strings.TrimSpace(identifier))
+	if strings.HasSuffix(strings.Split(lowerID, "?")[0], ".js") {
+		return "js"
+	}
+	return "url"
+}
+
+// repairPathWildcardAssets fixes cached bounty_program_assets and assets rows
+// that were misclassified as asset_type='wildcard' / is_wildcard=1 because
+// their URL path contained "/*" (without a subdomain wildcard "*."), and
+// recomputes bounty_programs.wildcard_count for affected programs.
+func repairPathWildcardAssets(db *DB) error {
+	type bountyAssetRow struct {
+		id, programID, identifier, category string
+	}
+	var toFixBounty []bountyAssetRow
+	rows, err := db.Query(`SELECT id, program_id, identifier, COALESCE(category,'')
+		FROM bounty_program_assets
+		WHERE (asset_type = 'wildcard' OR COALESCE(is_wildcard,0) = 1)
+		  AND identifier LIKE '%/*%'`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var r bountyAssetRow
+		if err := rows.Scan(&r.id, &r.programID, &r.identifier, &r.category); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if isPathOnlyWildcardURL(r.identifier) {
+			toFixBounty = append(toFixBounty, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	type projectAssetRow struct {
+		id, value, bountyType, bountyCategory string
+	}
+	var toFixAssets []projectAssetRow
+	arows, err := db.Query(`SELECT a.id, a.value, COALESCE(b.asset_type,''), COALESCE(b.category,'')
+		FROM assets a
+		LEFT JOIN bounty_program_assets b ON b.id = a.source_id
+		WHERE a.asset_type = 'wildcard'
+		  AND a.value LIKE '%/*%'`)
+	if err != nil {
+		return err
+	}
+	for arows.Next() {
+		var r projectAssetRow
+		if err := arows.Scan(&r.id, &r.value, &r.bountyType, &r.bountyCategory); err != nil {
+			_ = arows.Close()
+			return err
+		}
+		if isPathOnlyWildcardURL(r.value) {
+			toFixAssets = append(toFixAssets, r)
+		}
+	}
+	if err := arows.Err(); err != nil {
+		_ = arows.Close()
+		return err
+	}
+	_ = arows.Close()
+
+	if len(toFixBounty) == 0 && len(toFixAssets) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	affectedPrograms := make(map[string]bool, len(toFixBounty))
+	for _, r := range toFixBounty {
+		newType := repairedPathWildcardAssetType(r.identifier, r.category)
+		if _, err := tx.Exec(`UPDATE bounty_program_assets SET asset_type = ?, is_wildcard = 0 WHERE id = ?`, newType, r.id); err != nil {
+			return err
+		}
+		affectedPrograms[r.programID] = true
+	}
+	for programID := range affectedPrograms {
+		if _, err := tx.Exec(`UPDATE bounty_programs
+			SET wildcard_count = (
+				SELECT COUNT(*) FROM bounty_program_assets
+				WHERE program_id = bounty_programs.id AND active = 1 AND in_scope = 1 AND is_wildcard = 1
+			)
+			WHERE id = ?`, programID); err != nil {
+			return err
+		}
+	}
+	for _, r := range toFixAssets {
+		newType := r.bountyType
+		if newType == "" || newType == "wildcard" {
+			newType = repairedPathWildcardAssetType(r.value, r.bountyCategory)
+		}
+		if _, err := tx.Exec(`UPDATE assets SET asset_type = ? WHERE id = ?`, newType, r.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// repairBountyProgramRevisions fixes historical bounty_program_revisions rows
+// whose diff_json stored numeric 0/1 flags instead of JSON booleans, and strips
+// out-of-scope items from baseline revisions while updating added_count.
+func repairBountyProgramRevisions(db *DB) error {
+	type revRow struct {
+		id             string
+		decisionSource string
+		addedCount     int
+		removedCount   int
+		modifiedCount  int
+		diffJSON       string
+	}
+	var candidates []revRow
+	rows, err := db.Query(`SELECT id, COALESCE(decision_source,'sync'), added_count, removed_count, modified_count, diff_json
+		FROM bounty_program_revisions
+		WHERE diff_json LIKE '%:0%'
+		   OR diff_json LIKE '%:1%'
+		   OR diff_json LIKE '%: 0%'
+		   OR diff_json LIKE '%: 1%'
+		   OR (decision_source = 'baseline' AND (
+		        diff_json LIKE '%"in_scope":false%'
+		     OR diff_json LIKE '%"in_scope": false%'
+		     OR diff_json LIKE '%"eligible_submission":false%'
+		     OR diff_json LIKE '%"eligible_submission": false%'
+		   ))`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var r revRow
+		if err := rows.Scan(&r.id, &r.decisionSource, &r.addedCount, &r.removedCount, &r.modifiedCount, &r.diffJSON); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		candidates = append(candidates, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	boolFields := []string{"in_scope", "eligible_submission", "eligible_bounty"}
+	for _, r := range candidates {
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(r.diffJSON), &items); err != nil {
+			continue
+		}
+		changed := false
+		kept := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			for _, field := range boolFields {
+				if rawVal, exists := item[field]; exists {
+					if n, ok := rawVal.(float64); ok {
+						item[field] = n != 0
+						changed = true
+					}
+				}
+			}
+			if r.decisionSource == "baseline" {
+				inScope, _ := item["in_scope"].(bool)
+				eligSub, hasEligSub := item["eligible_submission"].(bool)
+				if !inScope || (hasEligSub && !eligSub) {
+					changed = true
+					continue
+				}
+			}
+			kept = append(kept, item)
+		}
+		if !changed && (r.decisionSource != "baseline" || r.addedCount == len(kept)) {
+			continue
+		}
+		if r.decisionSource == "baseline" && len(kept) == 0 && r.removedCount == 0 && r.modifiedCount == 0 {
+			if _, err := tx.Exec(`DELETE FROM bounty_program_revisions WHERE id = ?`, r.id); err != nil {
+				return err
+			}
+			continue
+		}
+		encoded, err := json.Marshal(kept)
+		if err != nil {
+			return err
+		}
+		if r.decisionSource == "baseline" {
+			if _, err := tx.Exec(`UPDATE bounty_program_revisions SET diff_json = ?, added_count = ? WHERE id = ?`, string(encoded), len(kept), r.id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(`UPDATE bounty_program_revisions SET diff_json = ? WHERE id = ?`, string(encoded), r.id); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // cleanupWatchScopeAssets converts all non-subdomain watch:scope rows to manual

@@ -3,12 +3,14 @@ import {
   CHANGE_TABS,
   categoryForChangeType,
   changeBadgeVariant,
+  changeHostEntries,
   changeHosts,
   inlineDiffPieces,
   isScopeEvent,
   parseFormattedStatusTitle,
   parseStatusTransition,
   scopeEventSummary,
+  summarizeNewHosts,
 } from './changesModel'
 
 describe('categoryForChangeType', () => {
@@ -210,5 +212,103 @@ describe('scopeEventSummary', () => {
     expect(scopeEventSummary({ ...base, source: 'notification', program_id: 'p1' })).toContain('Host landed.')
     expect(scopeEventSummary({ change_type: 'out_of_scope', url: 'api.example.test' })).toContain('Removed from eligible scope.')
     expect(scopeEventSummary({ change_type: 'scope_added', source: 'bounty', url: 'api.example.test', program_id: 'p1' })).toBe('api.example.test · p1 · Added to program scope.')
+  })
+})
+
+describe('changeHostEntries', () => {
+  it('parses structured metadata.entries for consolidated new_subdomain / new_host rows', () => {
+    const entries = changeHostEntries([
+      {
+        change_type: 'new_subdomain',
+        severity: 'medium',
+        metadata: {
+          total: 3,
+          entries: [
+            { host: 'admin.example.test', url: 'https://admin.example.test', status: 200, severity: 'medium', title: 'Admin', server: 'nginx' },
+            { host: 'api.example.test', url: 'https://api.example.test', status: 403, severity: 'low', server: 'cloudflare' },
+            { host: 'dns.example.test', url: '', status: 0, severity: 'low' },
+          ],
+        },
+      },
+    ])
+    expect(entries).toEqual([
+      { host: 'admin.example.test', url: 'https://admin.example.test', status: 200, severity: 'medium', title: 'Admin', server: 'nginx' },
+      { host: 'api.example.test', url: 'https://api.example.test', status: 403, severity: 'low', server: 'cloudflare' },
+      { host: 'dns.example.test', status: 0, severity: 'low' },
+    ])
+  })
+
+  it('falls back to legacy metadata.members and metadata.hosts and deduplicates across rows', () => {
+    const entries = changeHostEntries([
+      {
+        change_type: 'new_subdomain',
+        severity: 'low',
+        url: 'https://a.example.test',
+        metadata: {
+          status: 403,
+          server: 'cloudflare',
+          in_scope: true,
+          members: [
+            { host: 'a.example.test', in_scope: true },
+            { host: 'b.example.test', in_scope: true },
+          ],
+        },
+      },
+      {
+        change_type: 'new_host',
+        severity: 'medium',
+        url: 'https://c.example.test',
+        metadata: {
+          status: 200,
+          hosts: ['B.EXAMPLE.TEST', 'c.example.test'],
+        },
+      },
+      {
+        change_type: 'status_change',
+        severity: 'high',
+        metadata: { hosts: ['ignored.example.test'] },
+      },
+    ])
+    expect(entries).toEqual([
+      { host: 'a.example.test', url: 'https://a.example.test', status: 403, severity: 'low', server: 'cloudflare' },
+      { host: 'b.example.test', status: 403, severity: 'low', server: 'cloudflare' },
+      { host: 'c.example.test', url: 'https://c.example.test', status: 200, severity: 'medium' },
+    ])
+  })
+
+  it('upgrades a DNS-only duplicate entry when another row provides a live HTTP status', () => {
+    const entries = changeHostEntries([
+      { change_type: 'new_host', severity: 'low', metadata: { hosts: ['app.example.test'] } },
+      {
+        change_type: 'new_subdomain',
+        severity: 'medium',
+        metadata: {
+          entries: [{ host: 'app.example.test', url: 'https://app.example.test', status: 200, severity: 'medium', title: 'App' }],
+        },
+      },
+    ])
+    expect(entries).toEqual([
+      { host: 'app.example.test', url: 'https://app.example.test', status: 200, severity: 'low', title: 'App' },
+    ])
+  })
+
+  it('computes aggregate totals and truncation in summarizeNewHosts', () => {
+    const summary = summarizeNewHosts([
+      {
+        change_type: 'new_subdomain',
+        severity: 'medium',
+        metadata: {
+          total: 52,
+          truncated: true,
+          entries: [
+            { host: 'a.example.test', status: 200, severity: 'medium' },
+            { host: 'b.example.test', status: 403, severity: 'low' },
+          ],
+        },
+      },
+    ])
+    expect(summary.entries).toHaveLength(2)
+    expect(summary.total).toBe(52)
+    expect(summary.truncated).toBe(true)
   })
 })

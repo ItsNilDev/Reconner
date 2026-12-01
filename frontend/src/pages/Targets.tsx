@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { targets as targetsApi } from '../lib/api'
-import { Button, Input, Modal, Spinner, EmptyState, Badge } from '../components/ui'
+import {
+  Button,
+  Input,
+  Modal,
+  Spinner,
+  EmptyState,
+  Badge,
+  BulkSelectionBar,
+  CardSelectCheckbox,
+  applyRangeSelection,
+  shouldIgnoreCardClick,
+} from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ScanModal } from '../components/targets/ScanModal'
 import { useUIStore } from '../store/ui'
@@ -48,7 +59,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
   const loadSeq = useRef(0)
   // Multi-select state for bulk actions (checkbox per card + select-all).
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [selectMode, setSelectMode] = useState(false)
+  const lastSelectedIndexRef = useRef<number | null>(null)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
   // Coverage axis: 'all' | 'deep' | 'breadth'. Breadth projects run chained
@@ -62,23 +73,22 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
   const [resetRefresh, setResetRefresh] = useState(false)
   const [resetResults, setResetResults] = useState<BulkResetTargetsResponse | null>(null)
   const [resetSnapshot, setResetSnapshot] = useState<ResetSnapshot | null>(null)
-  const selectButtonRef = useRef<HTMLButtonElement>(null)
+  const selectVisibleButtonRef = useRef<HTMLButtonElement>(null)
   const resultsHeadingRef = useRef<HTMLHeadingElement>(null)
 
-  // The single page-wide selection reset. Every control that drops the whole
-  // selection goes through this so mode and the selected set cannot diverge.
+  // The single page-wide selection reset.
   const clearSelection = useCallback(() => {
     setSelected(new Set())
-    setSelectMode(false)
+    lastSelectedIndexRef.current = null
   }, [])
-  // The banner button disappears together with the selection. Give keyboard
-  // users a stable place to land instead of dropping focus to <body>.
+  // The banner disappears together with the selection. Give keyboard users a
+  // stable place to land instead of dropping focus to <body>.
   const clearSelectionFromBanner = () => {
     clearSelection()
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => selectButtonRef.current?.focus())
+      requestAnimationFrame(() => selectVisibleButtonRef.current?.focus())
     } else {
-      selectButtonRef.current?.focus()
+      selectVisibleButtonRef.current?.focus()
     }
   }
   useEffect(() => {
@@ -134,25 +144,41 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
     return k === 'network' || k === 'mixed'
   })
 
-  const toggleSelect = (id: string) => setSelected(prev => {
-    const next = new Set(prev)
-    if (next.has(id)) next.delete(id); else next.add(id)
-    return next
+  const prioRank: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 }
+  const sortedTargets = [...coverageTargets].sort((a, b) => {
+    const byName = () => (a.name || a.domain).localeCompare(b.name || b.domain) || a.id.localeCompare(b.id)
+    let result = 0
+    switch (sortBy) {
+      case 'findings':   result = (b.finding_count || 0) - (a.finding_count || 0); break
+      case 'subdomains': result = (b.subdomain_count || 0) - (a.subdomain_count || 0); break
+      case 'alive':      result = (b.alive_host_count || 0) - (a.alive_host_count || 0); break
+      case 'name':       return byName()
+      case 'priority':   result = (prioRank[b.priority] || 0) - (prioRank[a.priority] || 0); break
+      case 'status':     result = (a.scan_status || '').localeCompare(b.scan_status || ''); break
+      case 'last_scan':  result = (b.last_scan_at || '').localeCompare(a.last_scan_at || ''); break
+      case 'last_watch': result = (b.watch_last_run || '').localeCompare(a.watch_last_run || ''); break
+      case 'last_monitor': result = (b.monitor_last_run || '').localeCompare(a.monitor_last_run || ''); break
+      case 'created':
+      default:           result = (b.created_at || '').localeCompare(a.created_at || '')
+    }
+    return result || byName()
   })
-  // Clicking the only selected card unpicks it and leaves picking mode; any
-  // other card click only changes the selection.
-  const toggleSelectFromCard = (id: string) => {
-    if (selected.size === 1 && selected.has(id)) clearSelection()
-    else toggleSelect(id)
+
+  const handleToggleSelect = (id: string, index: number, shiftKey: boolean) => {
+    const visibleIds = sortedTargets.map(t => t.id)
+    setSelected(prev => applyRangeSelection(prev, visibleIds, id, index, lastSelectedIndexRef.current, shiftKey))
+    lastSelectedIndexRef.current = index
   }
   const allSelected = coverageTargets.length > 0 && coverageTargets.every(t => selected.has(t.id))
-  const toggleSelectAll = () => setSelected(allSelected ? new Set() : new Set(coverageTargets.map(t => t.id)))
+  const toggleSelectAll = () => {
+    lastSelectedIndexRef.current = null
+    setSelected(allSelected ? new Set() : new Set(coverageTargets.map(t => t.id)))
+  }
   // A bulk action may only touch projects still visible under the coverage
   // filter. A hidden selection must never be submitted (B12).
   const selectedVisibleIDs = coverageTargets.filter(t => selected.has(t.id)).map(t => t.id)
   const selectedVisibleNames = coverageTargets.filter(t => selected.has(t.id)).map(t => t.name || t.domain)
   const hiddenSelectedCount = selected.size - selectedVisibleIDs.length
-  // The canonical set is frozen here; everything below (display, guard and
   // POST body) reads the snapshot, never the live selection.
   const resetIds = resetSnapshot?.ids ?? []
 
@@ -369,26 +395,6 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
     failed: 'bg-severity-critical',
   }
 
-  const prioRank: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1 }
-  const sortedTargets = [...coverageTargets].sort((a, b) => {
-    const byName = () => (a.name || a.domain).localeCompare(b.name || b.domain) || a.id.localeCompare(b.id)
-    let result = 0
-    switch (sortBy) {
-      case 'findings':   result = (b.finding_count || 0) - (a.finding_count || 0); break
-      case 'subdomains': result = (b.subdomain_count || 0) - (a.subdomain_count || 0); break
-      case 'alive':      result = (b.alive_host_count || 0) - (a.alive_host_count || 0); break
-      case 'name':       return byName()
-      case 'priority':   result = (prioRank[b.priority] || 0) - (prioRank[a.priority] || 0); break
-      case 'status':     result = (a.scan_status || '').localeCompare(b.scan_status || ''); break
-      case 'last_scan':  result = (b.last_scan_at || '').localeCompare(a.last_scan_at || ''); break
-      case 'last_watch': result = (b.watch_last_run || '').localeCompare(a.watch_last_run || ''); break
-      case 'last_monitor': result = (b.monitor_last_run || '').localeCompare(a.monitor_last_run || ''); break
-      case 'created':
-      default:           result = (b.created_at || '').localeCompare(a.created_at || '')
-    }
-    return result || byName()
-  })
-
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -402,14 +408,6 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
           </p>
         </div>
         <div className="flex gap-2 flex-wrap">
-          {kindTargets.length > 0 && (
-            <Button ref={selectButtonRef} size="sm" variant="ghost" onClick={() => {
-              if (selectMode) clearSelection()
-              else { setSelected(new Set()); setSelectMode(true) }
-            }}>
-              {selectMode ? 'Done' : 'Select'}
-            </Button>
-          )}
           <Button size="sm" variant="ghost" onClick={() => fileRef.current?.click()}>Import</Button>
           <Button size="sm" variant="ghost" onClick={() => setQuickScanOpen(true)}>Quick scan from request</Button>
           <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>+ New Project</Button>
@@ -461,66 +459,59 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
             <option value="created" className="bg-surface-3">Newest</option>
           </select>
         </label>
-        {selectMode && (
-          <div className="flex items-center gap-3 text-xs">
-            <label className="flex items-center gap-1.5 p-1 cursor-pointer text-text-secondary select-none">
-              <input type="checkbox" aria-label="Select all visible projects" checked={allSelected} onChange={toggleSelectAll}
-                onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}
-                className="accent-accent w-5 h-5" />
-              Select all
-            </label>
-            <span className="text-text-muted">{selectedVisibleIDs.length} selected</span>
-            {/* The coverage action is pointless in the Network view: a network
-                project can never run watch rounds. */}
-            {filterKind !== 'network' && (
-              <Button size="sm" variant="ghost" disabled={selectedVisibleIDs.length === 0} onClick={() => setCoverageOpen(true)}>
-                Set coverage
-              </Button>
-            )}
-            <Button size="sm" variant="danger" disabled={selectedVisibleIDs.length === 0} onClick={() => setBulkOpen(true)}>
-              Delete selected
-            </Button>
-          </div>
+        {selected.size === 0 && coverageTargets.length > 0 && (
+          <button
+            ref={selectVisibleButtonRef}
+            type="button"
+            onClick={toggleSelectAll}
+            className="ml-auto px-2.5 py-1.5 text-[11px] text-accent hover:text-accent-hover transition-colors"
+          >
+            Select visible
+          </button>
         )}
       </div>
 
       {selected.size > 0 && (
-        <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div>
-            <p className="text-xs text-text-secondary">
-              <span className="font-semibold text-text-primary">{selectedVisibleIDs.length}</span> project{selectedVisibleIDs.length === 1 ? '' : 's'} selected
-            </p>
-            {selectedVisibleIDs.length > RESET_SELECT_LIMIT && (
-              <p className="mt-1 text-xs text-severity-medium">
-                Reset allows at most {RESET_SELECT_LIMIT} projects. Deselect {selectedVisibleIDs.length - RESET_SELECT_LIMIT} to continue.
-              </p>
-            )}
-            {hiddenSelectedCount > 0 && (
-              <p className="mt-1 text-xs text-severity-medium">
-                {hiddenSelectedCount} selected project{hiddenSelectedCount === 1 ? '' : 's'} hidden by the coverage/filter are not included in Reset. Use Clear selection to drop them.
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="ghost" onClick={toggleSelectAll}>
-              {allSelected ? 'Deselect visible' : 'Select visible'}
-            </Button>
-            <Button size="sm" variant="secondary" onClick={clearSelectionFromBanner}>Clear selection</Button>
-            {/* A network project can never run watch rounds, so coverage is
-                meaningless in the Network view. */}
-            {filterKind !== 'network' && (
-              <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0} onClick={() => setCoverageOpen(true)}>
-                Set coverage
+        <BulkSelectionBar
+          selectedVisibleCount={selectedVisibleIDs.length}
+          visibleCount={coverageTargets.length}
+          allVisibleSelected={allSelected}
+          selectAllLabel="Select all visible projects"
+          onToggleSelectAll={toggleSelectAll}
+          onClear={clearSelectionFromBanner}
+          escapeDisabled={createOpen || !!editTarget || !!deleteTarget || coverageOpen || bulkOpen || resetOpen || quickScanOpen || !!scanTarget}
+          warnings={(selectedVisibleIDs.length > RESET_SELECT_LIMIT || hiddenSelectedCount > 0) ? (
+            <>
+              {selectedVisibleIDs.length > RESET_SELECT_LIMIT && (
+                <p>
+                  Reset allows at most {RESET_SELECT_LIMIT} projects. Deselect {selectedVisibleIDs.length - RESET_SELECT_LIMIT} to continue.
+                </p>
+              )}
+              {hiddenSelectedCount > 0 && (
+                <p>
+                  {hiddenSelectedCount} selected project{hiddenSelectedCount === 1 ? '' : 's'} hidden by the coverage/filter are not included in Reset. Use Clear to drop them.
+                </p>
+              )}
+            </>
+          ) : undefined}
+          actions={
+            <>
+              {/* A network project can never run watch rounds, so coverage is
+                  meaningless in the Network view. */}
+              {filterKind !== 'network' && (
+                <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0} onClick={() => setCoverageOpen(true)}>
+                  Set coverage
+                </Button>
+              )}
+              <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0 || selectedVisibleIDs.length > RESET_SELECT_LIMIT} onClick={openReset}>
+                Reset projects
               </Button>
-            )}
-            <Button size="sm" variant="secondary" disabled={selectedVisibleIDs.length === 0 || selectedVisibleIDs.length > RESET_SELECT_LIMIT} onClick={openReset}>
-              Reset projects
-            </Button>
-            <Button size="sm" variant="danger" disabled={selectedVisibleIDs.length === 0} onClick={() => setBulkOpen(true)}>
-              Delete selected
-            </Button>
-          </div>
-        </div>
+              <Button size="sm" variant="danger" disabled={selectedVisibleIDs.length === 0} onClick={() => setBulkOpen(true)}>
+                Delete selected
+              </Button>
+            </>
+          }
+        />
       )}
 
       {loading
@@ -541,70 +532,43 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
               /></div>
           : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {sortedTargets.map(t => (
+              {sortedTargets.map((t, idx) => (
                 <div
                   key={t.id}
-                  // Button semantics live on the card root only while the
-                  // secondary controls are hidden. In normal mode the root is
-                  // a plain container, so it never claims to be a button while
-                  // it still holds the Scan/Edit/Delete controls.
-                  {...(selectMode ? {
-                    role: 'button',
-                    tabIndex: 0,
-                    'aria-pressed': selected.has(t.id),
-                    'aria-label': `${t.name || t.domain} project card`,
-                  } : {})}
-                  className={cn('card-hover p-4 cursor-pointer', selectMode && selected.has(t.id) && 'ring-1 ring-accent')}
-                  onClick={selectMode ? () => toggleSelectFromCard(t.id) : undefined}
-                  onKeyDown={selectMode ? (e: React.KeyboardEvent<HTMLDivElement>) => {
-                    // Inner controls own their keyboard events; only a key
-                    // pressed on the card itself may toggle the selection.
-                    if (e.target !== e.currentTarget) return
-                    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                  className={cn(
+                    'card-hover group p-4 cursor-pointer',
+                    selected.has(t.id) && 'ring-1 ring-accent bg-accent/[.04]',
+                  )}
+                  onClick={e => {
+                    if (shouldIgnoreCardClick(e)) return
+                    if (e.ctrlKey || e.metaKey) {
                       e.preventDefault()
-                      toggleSelectFromCard(t.id)
+                      handleToggleSelect(t.id, idx, e.shiftKey)
+                      return
                     }
-                  } : undefined}
+                    navigate(`/targets/${t.id}`)
+                  }}
                 >
                   <div className="flex items-start justify-between gap-2 mb-3">
                     <div className="flex items-start gap-3 min-w-0 flex-1">
-                      {/* Always rendered: the first checkbox click is also the
-                          entry point into whole-card selection mode. */}
-                      <label
-                        className="flex items-center p-1 shrink-0 cursor-pointer select-none"
-                        onClick={e => e.stopPropagation()}
-                        onKeyDown={e => e.stopPropagation()}
-                      >
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${t.name || t.domain}`}
-                          checked={selected.has(t.id)}
-                          onChange={() => { toggleSelect(t.id); if (!selectMode) setSelectMode(true) }}
-                          onClick={e => e.stopPropagation()}
-                          onKeyDown={e => e.stopPropagation()}
-                          className="accent-accent w-5 h-5"
-                        />
-                      </label>
+                      <CardSelectCheckbox
+                        checked={selected.has(t.id)}
+                        anySelected={selected.size > 0}
+                        label={`Select ${t.name || t.domain}`}
+                        onToggle={shift => handleToggleSelect(t.id, idx, shift)}
+                        className="mt-0.5"
+                      />
                       <ProgramLogo src={t.program_logo_url} name={t.name || t.domain} size="md" />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className={cn('w-2 h-2 rounded-full shrink-0', dot[t.scan_status] || 'bg-text-muted')} />
-                          {/* The project name is the only in-card navigation
-                              control; the card root never navigates in normal
-                              mode. In picking mode it becomes plain text so a
-                              click toggles the whole card instead. */}
-                          {selectMode ? (
-                            <span className="text-sm font-semibold truncate" title={t.domain}>{t.name || t.domain}</span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={e => { e.stopPropagation(); navigate(`/targets/${t.id}`) }}
-                              title={`Open ${t.name || t.domain}`}
-                              className="text-sm font-semibold truncate text-left hover:text-accent focus:outline-none focus:underline"
-                            >
-                              {t.name || t.domain}
-                            </button>
-                          )}
+                          <Link
+                            to={`/targets/${t.id}`}
+                            title={`Open ${t.name || t.domain}`}
+                            className="text-sm font-semibold truncate text-left hover:text-accent focus:outline-none focus:underline"
+                          >
+                            {t.name || t.domain}
+                          </Link>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           {/* Coverage badge: the tier the project runs. */}
@@ -631,10 +595,12 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                         </div>
                       </div>
                     </div>
-                    {!selectMode && (
-                    <div className="flex items-center gap-1 shrink-0"
+                    <div
+                      data-card-action
+                      className="flex items-center gap-1 shrink-0"
                       onClick={e => e.stopPropagation()}
-                      onKeyDown={e => e.stopPropagation()}>
+                      onKeyDown={e => e.stopPropagation()}
+                    >
                       <Button
                         size="sm"
                         variant="primary"
@@ -661,7 +627,6 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                         </svg>
                       </button>
                     </div>
-                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2 mb-3 text-center">

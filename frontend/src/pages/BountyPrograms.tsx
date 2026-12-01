@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { bounty as bountyApi } from '../lib/api'
-import { Badge, Button, EmptyState, Input, Modal, Skeleton } from '../components/ui'
+import {
+  Badge,
+  BulkSelectionBar,
+  Button,
+  CardSelectCheckbox,
+  EmptyState,
+  Input,
+  Modal,
+  Skeleton,
+  applyRangeSelection,
+  shouldIgnoreCardClick,
+} from '../components/ui'
 import { ProgramLogo } from '../components/ui/ProgramLogo'
 import { ProgramHistory } from '../components/bounty/ProgramHistory'
 import { useAuthStore } from '../store/auth'
@@ -70,7 +81,7 @@ export default function BountyPrograms() {
   const [creating, setCreating] = useState(false)
   const [importResult, setImportResult] = useState<{ name: string; assets: number; skipped: number } | null>(null)
   const [programSelected, setProgramSelected] = useState<Set<string>>(new Set())
-  const [programSelectMode, setProgramSelectMode] = useState(false)
+  const lastSelectedIndexRef = useRef<number | null>(null)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [bulkCoverage, setBulkCoverage] = useState<'breadth' | 'deep'>('breadth')
   const [bulkAssetPolicy, setBulkAssetPolicy] = useState<'all_eligible_web' | 'all_eligible'>('all_eligible_web')
@@ -138,13 +149,12 @@ export default function BountyPrograms() {
     const timer = setInterval(() => load(true), 2500)
     return () => clearInterval(timer)
   }, [detailIndex?.running, query])
-  // One page-wide clear: empties the full selection and leaves picking mode,
-  // restoring normal card-open behavior.
   const clearSelection = useCallback(() => {
     setProgramSelected(new Set())
-    setProgramSelectMode(false)
+    lastSelectedIndexRef.current = null
   }, [])
   useEffect(() => { setPage(1); clearSelection() }, [filters, clearSelection])
+  useEffect(() => { lastSelectedIndexRef.current = null }, [page])
   // Picks survive a page change so they can be reviewed: the banner warns
   // about hidden ones, the canonical visible set is what gets submitted, and
   // background polling prunes ids that are no longer on the current page.
@@ -153,8 +163,6 @@ export default function BountyPrograms() {
   // id is hidden/stale and is reported separately in the selection banner.
   const visibleProgramIDs = programs.filter(p => programSelected.has(p.id)).map(p => p.id)
   const hiddenSelectedCount = programSelected.size - visibleProgramIDs.length
-  // Done leaves picking mode but keeps the picks; Clear selection unpicks.
-  const donePicking = () => setProgramSelectMode(false)
   const clearSelectionFromBanner = () => {
     clearSelection()
     if (typeof requestAnimationFrame === 'function') {
@@ -217,27 +225,20 @@ export default function BountyPrograms() {
       .catch(e => addToast('error', e instanceof Error ? e.message : 'Could not load more program history'))
       .finally(() => setHistoryLoadingMore(false))
   }
-  const toggleProgramSelected = (id: string) => setProgramSelected(prev => {
-    const next = new Set(prev)
-    if (next.has(id)) next.delete(id)
-    else next.add(id)
-    return next
-  })
-  // A checkbox click (and Select page) is the entry point into whole-card
-  // selection mode; clicking the only selected card again leaves that mode.
-  const toggleProgramSelectedFromCard = (id: string) => {
-    if (programSelected.size === 1 && programSelected.has(id)) clearSelection()
-    else {
-      toggleProgramSelected(id)
-      setProgramSelectMode(true)
-    }
+  const handleToggleProgramSelect = (id: string, index: number, shiftKey: boolean) => {
+    const visibleIds = programs.map(p => p.id)
+    setProgramSelected(prev => applyRangeSelection(prev, visibleIds, id, index, lastSelectedIndexRef.current, shiftKey))
+    lastSelectedIndexRef.current = index
   }
   const allPageSelected = programs.length > 0 && programs.every(p => programSelected.has(p.id))
-  const toggleSelectAllPage = () => setProgramSelected(prev => {
-    const next = new Set(prev)
-    programs.forEach(p => { if (allPageSelected) next.delete(p.id); else next.add(p.id) })
-    return next
-  })
+  const toggleSelectAllPage = () => {
+    lastSelectedIndexRef.current = null
+    setProgramSelected(prev => {
+      const next = new Set(prev)
+      programs.forEach(p => { if (allPageSelected) next.delete(p.id); else next.add(p.id) })
+      return next
+    })
+  }
   const submitBulk = async () => {
     // Canonical current-page set only: hidden or stale picks are never sent.
     const ids = visibleProgramIDs
@@ -489,7 +490,16 @@ export default function BountyPrograms() {
             <span className="text-[10px] opacity-70">{moreFiltersOpen ? '▲' : '▼'}</span>
           </button>
           {filtersActive && <button type="button" className="text-[11px] text-accent hover:text-accent-hover" onClick={() => setFilters(initialFilters)}>Clear filters</button>}
-          {programs.length > 0 && <button ref={selectPageButtonRef} type="button" className="px-2.5 py-1.5 text-[11px] text-accent hover:text-accent-hover ml-auto" onClick={() => { setProgramSelectMode(true); toggleSelectAllPage() }}>{allPageSelected ? 'Deselect page' : 'Select page'}</button>}
+          {programSelected.size === 0 && programs.length > 0 && (
+            <button
+              ref={selectPageButtonRef}
+              type="button"
+              className="px-2.5 py-1.5 text-[11px] text-accent hover:text-accent-hover ml-auto transition-colors"
+              onClick={toggleSelectAllPage}
+            >
+              Select page
+            </button>
+          )}
         </div>
         {moreFiltersOpen && (
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5 pt-2 border-t border-white/[.06]">
@@ -506,35 +516,40 @@ export default function BountyPrograms() {
         )}
       </div>
 
-      {/* The mode bar stays visible with zero selected so Done is always
-          reachable (a filter/page change can empty the selection). */}
-      {(programSelected.size > 0 || programSelectMode) && (
-        <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div>
-            <p className="text-xs text-text-secondary">
-              <span className="font-semibold text-text-primary">{visibleProgramIDs.length}</span> program{visibleProgramIDs.length === 1 ? '' : 's'} selected for bulk import
-            </p>
-            {hiddenSelectedCount > 0 && (
-              <p className="mt-1 text-xs text-severity-medium">
-                {hiddenSelectedCount} selected program{hiddenSelectedCount === 1 ? '' : 's'} {hiddenSelectedCount === 1 ? 'is' : 'are'} hidden or stale and will not be imported. Use Clear selection to drop them.
-              </p>
-            )}
-            {visibleProgramIDs.length > BULK_SELECT_LIMIT && (
-              <p className="mt-1 text-xs text-severity-medium">
-                Bulk import allows at most {BULK_SELECT_LIMIT} programs. Deselect {visibleProgramIDs.length - BULK_SELECT_LIMIT} to continue.
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="ghost" onClick={toggleSelectAllPage}>
-              {allPageSelected ? 'Deselect visible' : 'Select visible'}
+      {programSelected.size > 0 && (
+        <BulkSelectionBar
+          selectedVisibleCount={visibleProgramIDs.length}
+          visibleCount={programs.length}
+          allVisibleSelected={allPageSelected}
+          selectAllLabel="Select all visible programs"
+          onToggleSelectAll={toggleSelectAllPage}
+          onClear={clearSelectionFromBanner}
+          escapeDisabled={!!detail || bulkOpen}
+          warnings={(hiddenSelectedCount > 0 || visibleProgramIDs.length > BULK_SELECT_LIMIT) ? (
+            <>
+              {hiddenSelectedCount > 0 && (
+                <p>
+                  {hiddenSelectedCount} selected program{hiddenSelectedCount === 1 ? '' : 's'} {hiddenSelectedCount === 1 ? 'is' : 'are'} hidden or stale and will not be imported. Use Clear to drop {hiddenSelectedCount === 1 ? 'it' : 'them'}.
+                </p>
+              )}
+              {visibleProgramIDs.length > BULK_SELECT_LIMIT && (
+                <p>
+                  Bulk import allows at most {BULK_SELECT_LIMIT} programs. Deselect {visibleProgramIDs.length - BULK_SELECT_LIMIT} to continue.
+                </p>
+              )}
+            </>
+          ) : undefined}
+          actions={
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={visibleProgramIDs.length === 0 || visibleProgramIDs.length > BULK_SELECT_LIMIT}
+              onClick={() => { setBulkResults(null); setBulkOpen(true) }}
+            >
+              Create projects
             </Button>
-            <Button size="sm" variant="secondary" onClick={clearSelectionFromBanner}>Clear selection</Button>
-            {/* Done only leaves whole-card picking; the picks stay for review. */}
-            {programSelectMode && <Button size="sm" variant="ghost" onClick={donePicking}>Done</Button>}
-            <Button size="sm" disabled={visibleProgramIDs.length === 0 || visibleProgramIDs.length > BULK_SELECT_LIMIT} onClick={() => { setBulkResults(null); setBulkOpen(true) }}>Create projects</Button>
-          </div>
-        </div>
+          }
+        />
       )}
 
       {loading ? (
@@ -543,10 +558,19 @@ export default function BountyPrograms() {
         <div className="card"><EmptyState title={running ? 'Catalog sync is running' : detailIndex?.running ? 'Checking unopened program scopes' : 'No programs match these filters'} description={running ? 'Lightweight provider indexes are being cached; individual scopes load on demand.' : detailIndex?.running ? 'The filtered list fills automatically as every cached program scope is checked.' : 'Clear filters, or ask an administrator to refresh the public catalogs.'} action={!running && !detailIndex?.running && user?.role === 'admin' ? <Button size="sm" onClick={triggerSync}>Start refresh</Button> : undefined}/></div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-          {programs.map(p => <ProgramCard key={p.id} program={p} favorite={favorites[p.id]} selected={programSelected.has(p.id)}
-            selectMode={programSelectMode}
-            onToggleSelect={() => toggleProgramSelectedFromCard(p.id)} onOpen={() => openProgram(p)}
-            onToggleFavorite={() => toggleFavorite(p.id)} onChangePolicy={policy => setFavoritePolicy(p.id, policy)} />)}
+          {programs.map((p, idx) => (
+            <ProgramCard
+              key={p.id}
+              program={p}
+              favorite={favorites[p.id]}
+              selected={programSelected.has(p.id)}
+              anySelected={programSelected.size > 0}
+              onToggleSelect={shift => handleToggleProgramSelect(p.id, idx, shift)}
+              onOpen={() => openProgram(p)}
+              onToggleFavorite={() => toggleFavorite(p.id)}
+              onChangePolicy={policy => setFavoritePolicy(p.id, policy)}
+            />
+          ))}
         </div>
       )}
 
@@ -747,71 +771,93 @@ function Select({ value, onChange, options }: { value: string; onChange: (v:stri
   return <select value={value} onChange={e=>onChange(e.target.value)} className="h-9 w-full bg-surface-alt border border-border rounded-lg px-2.5 text-xs text-text-primary outline-none focus:border-accent/60">{options.map(([v,l])=><option key={v} value={v} className="bg-surface-3">{l}</option>)}</select>
 }
 
-function ProgramCard({ program:p, favorite, selected, selectMode, onToggleSelect, onOpen, onToggleFavorite, onChangePolicy }: {
-  program:BountyProgram; favorite?: BountyFavorite; selected:boolean; selectMode:boolean; onToggleSelect:()=>void; onOpen:()=>void; onToggleFavorite:()=>void; onChangePolicy:(policy:string)=>void
+function ProgramCard({ program:p, favorite, selected, anySelected, onToggleSelect, onOpen, onToggleFavorite, onChangePolicy }: {
+  program:BountyProgram; favorite?: BountyFavorite; selected:boolean; anySelected:boolean; onToggleSelect:(shiftKey:boolean)=>void; onOpen:()=>void; onToggleFavorite:()=>void; onChangePolicy:(policy:string)=>void
 }) {
   const reward = p.offers_bounties ? (p.min_reward_cents > 0 ? `${money(p.min_reward_cents,p.currency)}–${money(p.max_reward_cents,p.currency)}` : money(p.max_reward_cents,p.currency)) : 'VDP'
   const stop = (e: React.SyntheticEvent) => e.stopPropagation()
-  const body = <>
-    <div className="flex items-start gap-3"><ProgramLogo src={p.logo_url} name={p.name} size="md" /><div className="min-w-0 flex-1"><div className="flex items-center gap-1.5 flex-wrap"><h2 className="text-sm font-semibold truncate">{p.name}</h2><span className={cn('text-[9px] px-1.5 py-0.5 rounded border shrink-0',providerTone(p.provider))}>{providerLabel(p.provider)}</span>{p.status && p.status !== 'live' && <span className="text-[9px] px-1.5 py-0.5 rounded border border-white/10 bg-white/5 text-text-muted shrink-0 capitalize">{p.status}</span>}</div><p className="text-[10px] text-text-muted truncate mt-0.5">{p.industry || p.handle}</p></div></div>
-    <p className="mt-3 text-[11px] text-text-secondary line-clamp-2 min-h-8">{p.description || 'Open the official scope and select assets for a project.'}</p>
-    <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-white/[.05]"><Metric value={p.details_loaded?String(p.in_scope_count):'…'} label="assets"/><Metric value={String(p.wildcard_count)} label="wildcards"/><Metric value={reward} label={p.min_reward_cents > 0 ? 'reward range' : 'max reward'}/></div>
-    <div className="flex items-center justify-between mt-3 text-[10px] text-text-muted"><span>{p.started_at?`Started ${timeAgo(p.started_at)}`:'Start date unavailable'}</span><span className="text-accent">View scope →</span></div>
-  </>
-  return <div
-    className={cn('card-hover p-4 text-left min-w-0 relative', selected && 'ring-1 ring-accent')}
-    // The whole card is a button only while picking, when the favorite and
-    // policy controls are suppressed. In normal mode the inner open button is
-    // the real, keyboard-accessible navigation control.
-    {...(selectMode ? {
-      role: 'button',
-      tabIndex: 0,
-      'aria-pressed': selected,
-      'aria-label': `${p.name} program card`,
-    } : {})}
-    // The root navigates only while picking. In normal mode the inner open
-    // button below is the single navigation control.
-    onClick={selectMode ? onToggleSelect : undefined}
-    onKeyDown={selectMode ? (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.target !== e.currentTarget) return
-      if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
-        e.preventDefault()
-        onToggleSelect()
-      }
-    } : undefined}
-  >
-    <div className="flex items-center justify-between gap-2 mb-2">
-      <label className="flex items-center gap-1.5 p-1 text-[10px] text-text-muted cursor-pointer select-none"
-        onClick={stop} onKeyDown={stop}>
-        <input type="checkbox" aria-label={`Select ${p.name}`} checked={selected} onChange={onToggleSelect}
-          onClick={stop} onKeyDown={stop} className="accent-accent w-5 h-5" />
-        Select
-      </label>
-      {/* Secondary actions return when picking mode exits, so a whole-card
-          click has no exceptions while selecting. */}
-      {!selectMode && (
-        <button type="button" onClick={e => { e.stopPropagation(); onToggleFavorite() }} onKeyDown={stop}
+  return (
+    <div
+      className={cn(
+        'card-hover group p-4 text-left min-w-0 relative cursor-pointer',
+        selected && 'ring-1 ring-accent bg-accent/[.04]',
+      )}
+      onClick={e => {
+        if (shouldIgnoreCardClick(e)) return
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+          return
+        }
+        onOpen()
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start gap-3 min-w-0 flex-1">
+          <CardSelectCheckbox
+            checked={selected}
+            anySelected={anySelected}
+            label={`Select ${p.name}`}
+            onToggle={onToggleSelect}
+            className="mt-0.5"
+          />
+          <ProgramLogo src={p.logo_url} name={p.name} size="md" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h2 className="text-sm font-semibold min-w-0 max-w-full">
+                <button
+                  type="button"
+                  onClick={onOpen}
+                  className="block w-full truncate text-left hover:text-accent focus:outline-none focus:underline"
+                >
+                  {p.name}
+                </button>
+              </h2>
+              <span className={cn('text-[9px] px-1.5 py-0.5 rounded border shrink-0', providerTone(p.provider))}>{providerLabel(p.provider)}</span>
+              {p.status && p.status !== 'live' && <span className="text-[9px] px-1.5 py-0.5 rounded border border-white/10 bg-white/5 text-text-muted shrink-0 capitalize">{p.status}</span>}
+            </div>
+            <p className="text-[10px] text-text-muted truncate mt-0.5">{p.industry || p.handle}</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          data-card-action
+          onClick={e => { e.stopPropagation(); onToggleFavorite() }}
+          onKeyDown={stop}
           title={favorite ? 'Remove from favorites' : 'Favorite — get notified (and optionally auto-scanned) on new scope'}
-          className={cn('text-lg leading-none transition-colors', favorite ? 'text-severity-medium' : 'text-text-muted/40 hover:text-text-muted')}>
+          className={cn('text-lg leading-none shrink-0 p-0.5 transition-colors', favorite ? 'text-severity-medium' : 'text-text-muted/40 hover:text-text-muted')}
+        >
           {favorite ? '★' : '☆'}
         </button>
+      </div>
+      <p className="mt-3 text-[11px] text-text-secondary line-clamp-2 min-h-8">{p.description || 'Open the official scope and select assets for a project.'}</p>
+      <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-white/[.05]">
+        <Metric value={p.details_loaded ? String(p.in_scope_count) : '…'} label="assets" />
+        <Metric value={String(p.wildcard_count)} label="wildcards" />
+        <Metric value={reward} label={p.min_reward_cents > 0 ? 'reward range' : 'max reward'} />
+      </div>
+      <div className="flex items-center justify-between mt-3 text-[10px] text-text-muted">
+        <span>{p.started_at ? `Started ${timeAgo(p.started_at)}` : 'Start date unavailable'}</span>
+        <span className="text-accent">View scope →</span>
+      </div>
+      {favorite && (
+        <div data-card-action className="mt-3 pt-3 border-t border-white/[.05]" onClick={stop} onKeyDown={stop}>
+          <label className="flex items-center gap-2 text-[10px] text-text-muted">
+            <span className="text-severity-medium">★ watching</span>
+            <select
+              value={favorite.auto_scan_policy}
+              onChange={e => { e.stopPropagation(); onChangePolicy(e.target.value) }}
+              onClick={stop}
+              onKeyDown={stop}
+              className="ml-auto bg-surface-alt border border-border rounded px-1.5 py-1 text-[10px] text-text-primary"
+            >
+              {Object.entries(policyLabel).map(([v, l]) => <option key={v} value={v} className="bg-surface-3">{l}</option>)}
+            </select>
+          </label>
+        </div>
       )}
     </div>
-    {/* In selection mode the open target is a plain element: clicks bubble to
-        the card and toggle instead of opening the program. */}
-    {selectMode
-      ? <div className="w-full text-left">{body}</div>
-      : <button type="button" onClick={e => { e.stopPropagation(); onOpen() }} onKeyDown={stop} className="w-full text-left">{body}</button>}
-    {!selectMode && favorite && <div className="mt-3 pt-3 border-t border-white/[.05]" onClick={stop} onKeyDown={stop}>
-      <label className="flex items-center gap-2 text-[10px] text-text-muted">
-        <span className="text-severity-medium">★ watching</span>
-        <select value={favorite.auto_scan_policy} onChange={e => { e.stopPropagation(); onChangePolicy(e.target.value) }} onClick={stop} onKeyDown={stop}
-          className="ml-auto bg-surface-alt border border-border rounded px-1.5 py-1 text-[10px] text-text-primary">
-          {Object.entries(policyLabel).map(([v,l]) => <option key={v} value={v} className="bg-surface-3">{l}</option>)}
-        </select>
-      </label>
-    </div>}
-  </div>
+  )
 }
 
 function Metric({value,label}:{value:string;label:string}){return <div><div className="text-xs font-semibold text-text-primary truncate">{value}</div><div className="text-[9px] text-text-muted">{label}</div></div>}

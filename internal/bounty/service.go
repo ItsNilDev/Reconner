@@ -391,7 +391,7 @@ func normalizeAssetType(provider, typ, identifier string) string {
 		}
 	}
 	switch {
-	case strings.Contains(t, "wildcard") || strings.HasPrefix(id, "*.") || scanner.IsSubdomainWildcardIdentifier(id) || strings.Contains(id, "/*"):
+	case strings.HasPrefix(id, "*.") || scanner.IsSubdomainWildcardIdentifier(id) || (strings.Contains(t, "wildcard") && !strings.Contains(id, "/*")):
 		if !webShaped {
 			return "other"
 		}
@@ -731,20 +731,25 @@ func (s *Service) replaceAssets(ctx context.Context, p *Program) error {
 			items := make([]ProgramRevisionItem, 0, len(p.Assets))
 			for i := range p.Assets {
 				a := &p.Assets[i]
+				if !isScopeActiveAsset(a) {
+					continue
+				}
 				items = append(items, ProgramRevisionItem{
 					Kind: "added", Identifier: a.Identifier, AssetType: a.AssetType,
 					InScope: a.InScope, EligibleSubmission: a.EligibleSubmission, EligibleBounty: a.EligibleBounty,
 					MaxSeverity: a.MaxSeverity,
 				})
 			}
-			diffJSON, err := json.Marshal(items)
-			if err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO bounty_program_revisions(
-				id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source)
-				VALUES(?,?,?,?,?,?,?,?,?)`, uuid.New().String(), p.ID, p.ScopeHash, "", len(items), 0, 0, string(diffJSON), "baseline"); err != nil {
-				return err
+			if len(items) > 0 {
+				diffJSON, err := json.Marshal(items)
+				if err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, `INSERT INTO bounty_program_revisions(
+					id,program_id,scope_hash,prev_scope_hash,added_count,removed_count,modified_count,diff_json,decision_source)
+					VALUES(?,?,?,?,?,?,?,?,?)`, uuid.New().String(), p.ID, p.ScopeHash, "", len(items), 0, 0, string(diffJSON), "baseline"); err != nil {
+					return err
+				}
 			}
 		}
 	}

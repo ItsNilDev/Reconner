@@ -92,6 +92,7 @@ function success(data: unknown) {
 
 function matchesDefaultView(r: ChangeEntry): boolean {
   if (r.source === 'watch' && r.change_type === 'new_subdomain') return true
+  if ((r.source === 'watch' || r.source === 'monitor') && r.change_type === 'tech_change') return true
   if ((r.source === 'watch' || r.source === 'monitor') &&
     (r.change_type === 'status_change' || r.change_type === 'http_change' || r.change_type === 'page_change')) {
     const parsed = parseStatusTransition(r.old_value || '', r.new_value || '')
@@ -163,33 +164,41 @@ function mockApi(opts?: { changes?: ChangeEntry[]; rounds?: WatchRound[] }) {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('global Changes page', () => {
-  it('renders a flat feed with field diffs and source badges', async () => {
+  it('defaults to All history without default_view=1 and switches to Daily signals with tech_change', async () => {
+    const user = userEvent.setup()
     const fetchMock = mockApi()
     render(<MemoryRouter><Changes /></MemoryRouter>)
 
     await screen.findByRole('heading', { name: 'Changes' })
-    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('default_view=1'))).toBe(true)
-    expect(await screen.findByText('NEW HOST')).toBeInTheDocument()
+    expect(await screen.findByText('NEW HOSTS')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('default_view=1'))).toBe(false)
     expect(screen.getByText('api.beta.test · Example Program · Scope modified.')).toBeInTheDocument()
     expect(screen.getAllByText('STATUS CODE').length).toBeGreaterThan(0)
+    expect(screen.getByText('TECHNOLOGIES')).toBeInTheDocument()
+    expect(screen.getByText('JAVASCRIPT')).toBeInTheDocument()
     expect(screen.getAllByText('Watch').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Bounty').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Bell').length).toBeGreaterThan(0)
     expect(screen.getByText('In scope:')).toBeInTheDocument()
-    expect(document.body.textContent).not.toContain('hash=aaa')
+
+    await user.click(screen.getByRole('button', { name: 'Daily signals' }))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('default_view=1'))).toBe(true))
+    expect(screen.getByText('TECHNOLOGIES')).toBeInTheDocument()
+    expect(screen.getByText('NEW HOSTS')).toBeInTheDocument()
     expect(screen.queryByText('JAVASCRIPT')).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('hash=aaa')
   })
 
   it('filters the feed with mutually-exclusive type tabs', async () => {
     const user = userEvent.setup()
     mockApi()
     render(<MemoryRouter><Changes /></MemoryRouter>)
-    await waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     await user.click(screen.getByRole('button', { name: 'Status & Redirects' }))
     await waitFor(() => expect(screen.queryByText('JAVASCRIPT')).not.toBeInTheDocument())
     expect(screen.getAllByText('STATUS CODE').length).toBeGreaterThan(0)
-    expect(screen.queryByText('NEW HOST')).not.toBeInTheDocument()
+    expect(screen.queryByText('NEW HOSTS')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Titles' }))
     await waitFor(() => expect(screen.getByText('HTTP / PAGE')).toBeInTheDocument())
@@ -206,19 +215,19 @@ describe('global Changes page', () => {
     expect(screen.queryByText('STATUS CODE')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'New hosts' }))
-    await waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
     expect(screen.queryByText('JAVASCRIPT')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Scope' }))
     await waitFor(() => expect(screen.getByText('api.beta.test · Example Program · Scope modified.')).toBeInTheDocument())
-    expect(screen.queryByText('NEW HOST')).not.toBeInTheDocument()
+    expect(screen.queryByText('NEW HOSTS')).not.toBeInTheDocument()
   })
 
   it('filters by round when a round chip is clicked', async () => {
     const user = userEvent.setup()
     const fetchMock = mockApi()
     render(<MemoryRouter><Changes /></MemoryRouter>)
-    await waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     const roundButton = screen.getByRole('button', { name: /alpha\.test.*finished/ })
     fetchMock.mockClear()
@@ -234,7 +243,7 @@ describe('global Changes page', () => {
     const user = userEvent.setup()
     const fetchMock = mockApi()
     render(<MemoryRouter><Changes /></MemoryRouter>)
-    await waitFor(() => expect(screen.getByText('NEW HOST')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('NEW HOSTS')).toBeInTheDocument())
 
     await user.click(screen.getByRole('button', { name: 'Mark all read' }))
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) =>
@@ -279,8 +288,11 @@ describe('global Changes page', () => {
     render(<MemoryRouter><Changes /></MemoryRouter>)
 
     expect(await screen.findByText('new.beta.test · Example Program · Added to program scope.')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'All history' }))
-    expect(await screen.findByText('legacy.alpha.test · Example Program · Host landed.')).toBeInTheDocument()
+    expect(screen.getByText('legacy.alpha.test · Example Program · Host landed.')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Daily signals' }))
+    await waitFor(() => expect(screen.queryByText('legacy.alpha.test · Example Program · Host landed.')).not.toBeInTheDocument())
+    expect(screen.getByText('new.beta.test · Example Program · Added to program scope.')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Scope' }))
     expect(await screen.findByText('new.beta.test · Example Program · Added to program scope.')).toBeInTheDocument()

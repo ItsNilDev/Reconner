@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
@@ -833,6 +834,61 @@ func (s *Service) ListTargetHistoryEnvelope(ctx context.Context, targetID string
 	}, nil
 }
 
+// flexBool unmarshals both standard JSON booleans (true/false) and legacy
+// SQLite integer flags (0/1) produced by earlier baseline backfills.
+type flexBool bool
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	switch s {
+	case "true", "1":
+		*b = true
+		return nil
+	case "false", "0", "null":
+		*b = false
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err == nil {
+		*b = flexBool(v)
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		*b = flexBool(n != 0)
+		return nil
+	}
+	return fmt.Errorf("cannot unmarshal %s into bool", s)
+}
+
+// UnmarshalJSON decodes ProgramRevisionItem while tolerating legacy numeric
+// 0/1 flags for boolean fields alongside standard JSON booleans.
+func (item *ProgramRevisionItem) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		Kind               string             `json:"kind"`
+		Identifier         string             `json:"identifier"`
+		AssetType          string             `json:"asset_type,omitempty"`
+		InScope            flexBool           `json:"in_scope"`
+		EligibleSubmission flexBool           `json:"eligible_submission"`
+		EligibleBounty     flexBool           `json:"eligible_bounty"`
+		MaxSeverity        string             `json:"max_severity,omitempty"`
+		Fields             []ProgramDiffField `json:"fields,omitempty"`
+	}
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	item.Kind = raw.Kind
+	item.Identifier = raw.Identifier
+	item.AssetType = raw.AssetType
+	item.InScope = bool(raw.InScope)
+	item.EligibleSubmission = bool(raw.EligibleSubmission)
+	item.EligibleBounty = bool(raw.EligibleBounty)
+	item.MaxSeverity = raw.MaxSeverity
+	item.Fields = raw.Fields
+	return nil
+}
+
 func scanProgramRevisions(rows *sql.Rows) ([]ProgramRevision, error) {
 	out := []ProgramRevision{}
 	for rows.Next() {
@@ -847,7 +903,9 @@ func scanProgramRevisions(rows *sql.Rows) ([]ProgramRevision, error) {
 		if recorded.Valid {
 			rev.RecordedAt = recorded.Time
 		}
-		_ = json.Unmarshal([]byte(diffJSON), &rev.Items)
+		if err := json.Unmarshal([]byte(diffJSON), &rev.Items); err != nil {
+			slog.Warn("Failed to decode bounty program revision diff_json", "revision_id", rev.ID, "program_id", rev.ProgramID, "error", err)
+		}
 		if rev.Items == nil {
 			rev.Items = []ProgramRevisionItem{}
 		}

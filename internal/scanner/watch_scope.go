@@ -24,6 +24,9 @@ type WatchScopeEntry struct {
 	AssetID    string
 	Identifier string
 	IsWildcard bool
+	// PathPrefix is empty for whole-host entries ("", "/", "/*", "/**") and holds
+	// the normalized path prefix (e.g. "/Salaries/") for subpath-scoped URLs.
+	PathPrefix string
 
 	// host is the normalized hostname used for matching (lowercase, punycode,
 	// no trailing dot, no port).
@@ -57,8 +60,10 @@ type WatchScopeHost struct {
 //
 // Returns the entries, whether the project has ANY linked program (a project
 // without one is a manual project: nothing is ever landable for it), and an
-// error. Identifiers that cannot be bare hosts (a path-scoped URL) or that use
-// an unsupported glob are skipped with one warning line each.
+// error. Whole-host rules (including root wildcards such as "https://host/*")
+// get PathPrefix == ""; subpath-scoped URLs get a non-empty PathPrefix so
+// URLMatchesWatchScope can match them without letting bare-host matchers
+// approve unrelated paths. Unsupported globs are skipped.
 func LoadWatchEligibleScope(ctx context.Context, db *database.DB, targetID string) ([]WatchScopeEntry, bool, error) {
 	var linked int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_programs WHERE target_id = ?`, targetID).Scan(&linked); err != nil {
@@ -91,12 +96,13 @@ func LoadWatchEligibleScope(ctx context.Context, db *database.DB, targetID strin
 			// cannot become watch-landed hosts.
 			continue
 		}
-		host, ok := normalizeScopeIdentifier(e.Identifier)
+		host, wildHost, pathPrefix, ok := parseScopeEntry(e.Identifier)
 		if !ok {
 			skipped = append(skipped, e.Identifier)
 			continue
 		}
-		e.IsWildcard = wildcard == 1 || IsSubdomainWildcardIdentifier(e.Identifier)
+		e.IsWildcard = wildHost || (wildcard == 1 && pathPrefix == "" && !hasPathWildcardGlob(e.Identifier))
+		e.PathPrefix = pathPrefix
 		e.host = host
 		entries = append(entries, e)
 	}
@@ -137,10 +143,11 @@ func normalizeScopeIdentifier(raw string) (string, bool) {
 }
 
 // NormalizeSubdomainWildcardApex parses a subdomain wildcard identifier such as
-// "*.example.com", "https://*.example.com/", or "*.example.com:8443" and returns
-// its normalized ASCII apex ("example.com", true). Rejects exact domains,
-// path-scoped URLs ("https://example.com/*"), mid-domain globs ("sub.*.example.com"),
-// missing-dot globs ("*example.com"), and IP literals.
+// "*.example.com", "https://*.example.com/", "https://*.example.com/*", or
+// "*.example.com:8443" and returns its normalized ASCII apex ("example.com", true).
+// Rejects exact domains, host-only path wildcards ("https://example.com/*"),
+// subpath URLs ("https://*.example.com/api"), mid-domain globs
+// ("sub.*.example.com"), missing-dot globs ("*example.com"), and IP literals.
 func NormalizeSubdomainWildcardApex(raw string) (string, bool) {
 	host, _, ok := splitScopeHostPort(raw)
 	if !ok {
@@ -167,8 +174,9 @@ func IsSubdomainWildcardIdentifier(raw string) bool {
 	return ok
 }
 
-// NormalizeWatchScopeBareHost parses a bare non-IP host (no non-"/" path, no "*")
-// such as "example.com" or "https://example.com/" and returns its normalized ASCII host.
+// NormalizeWatchScopeBareHost parses a bare non-IP host (empty, "/", "/*", or
+// "/**" path; no "*" in host) such as "example.com", "https://example.com/", or
+// "https://example.com/*" and returns its normalized ASCII host.
 func NormalizeWatchScopeBareHost(raw string) (string, bool) {
 	host, _, ok := splitScopeHostPort(raw)
 	if !ok {
@@ -185,9 +193,169 @@ func NormalizeWatchScopeBareHost(raw string) (string, bool) {
 	return strings.ToLower(ascii), true
 }
 
+// isRootWildcardPath reports whether a URL path represents the whole host
+// ("", "/", "/*", "/**").
+func isRootWildcardPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return true
+	}
+	trimmed := strings.Trim(p, "/")
+	return trimmed == "" || trimmed == "*" || trimmed == "**"
+}
+
+// stripPathWildcardSuffix removes trailing wildcard glob segments ("/*", "/**",
+// "/*/", "/**/", or trailing "*") from a URL path while preserving the directory
+// slash when present (e.g. "/*" -> "/", "/Salaries/*" -> "/Salaries/").
+func stripPathWildcardSuffix(p string) string {
+	for {
+		switch {
+		case strings.HasSuffix(p, "/**"):
+			p = strings.TrimSuffix(p, "**")
+		case strings.HasSuffix(p, "/*"):
+			p = strings.TrimSuffix(p, "*")
+		case strings.HasSuffix(p, "/*/"):
+			p = strings.TrimSuffix(p, "*/")
+		case strings.HasSuffix(p, "/**/"):
+			p = strings.TrimSuffix(p, "**/")
+		case strings.HasSuffix(p, "*"):
+			p = strings.TrimSuffix(p, "*")
+		default:
+			return p
+		}
+	}
+}
+
+// StripPathWildcardGlob strips trailing path wildcard globs ("/*", "/**", "*")
+// from a URL's path without altering host wildcards such as "*.example.com".
+// Examples:
+//   - "https://api.fishbowlapp.com/*" -> "https://api.fishbowlapp.com/"
+//   - "https://www.glassdoor.com/Salaries/*" -> "https://www.glassdoor.com/Salaries/"
+//   - "*.example.com" -> "*.example.com"
+func StripPathWildcardGlob(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return trimmed
+		}
+		cleaned := stripPathWildcardSuffix(u.Path)
+		if cleaned == u.Path {
+			return trimmed
+		}
+		u.Path = cleaned
+		u.RawPath = ""
+		return u.String()
+	}
+	slash := strings.Index(trimmed, "/")
+	if slash < 0 {
+		return trimmed
+	}
+	hostPart := trimmed[:slash]
+	rest := trimmed[slash:]
+	suffix := ""
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		suffix = rest[i:]
+		rest = rest[:i]
+	}
+	cleaned := stripPathWildcardSuffix(rest)
+	return hostPart + cleaned + suffix
+}
+
+// hasPathWildcardGlob reports whether raw contains a wildcard "*" inside its
+// path component (as opposed to only in the hostname).
+func hasPathWildcardGlob(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return false
+		}
+		return strings.Contains(u.Path, "*")
+	}
+	if i := strings.Index(raw, "/"); i >= 0 {
+		pathPart := raw[i:]
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		return strings.Contains(pathPart, "*")
+	}
+	return false
+}
+
+// parseScopeEntry parses a program asset identifier into a normalized host,
+// whether the host itself is a subdomain wildcard ("*.base"), and an optional
+// normalized PathPrefix (empty for whole-host identifiers including root
+// wildcards "/*", "/**").
+func parseScopeEntry(raw string) (host string, isWildcardHost bool, pathPrefix string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false, "", false
+	}
+	var rawHost, rawPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "", false, "", false
+		}
+		rawHost, _ = splitHostPort(u.Host)
+		rawPath = u.Path
+	} else {
+		clean := raw
+		if i := strings.IndexAny(clean, "?#"); i >= 0 {
+			clean = clean[:i]
+		}
+		if i := strings.Index(clean, "/"); i >= 0 {
+			rawHost, _ = splitHostPort(clean[:i])
+			rawPath = clean[i:]
+		} else {
+			rawHost, _ = splitHostPort(clean)
+		}
+	}
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return "", false, "", false
+	}
+	if strings.Contains(rawHost, "*") {
+		if !strings.HasPrefix(rawHost, "*.") || strings.Contains(rawHost[2:], "*") {
+			return "", false, "", false
+		}
+		isWildcardHost = true
+		rawHost = rawHost[2:]
+	}
+	rawHost = strings.TrimSuffix(rawHost, ".")
+	if rawHost == "" {
+		return "", false, "", false
+	}
+	ascii, err := idna.Lookup.ToASCII(rawHost)
+	if err != nil || ascii == "" {
+		return "", false, "", false
+	}
+	host = strings.ToLower(ascii)
+
+	rawPath = strings.TrimSpace(rawPath)
+	if isRootWildcardPath(rawPath) {
+		return host, isWildcardHost, "", true
+	}
+	cleaned := stripPathWildcardSuffix(rawPath)
+	if strings.Contains(cleaned, "*") {
+		return "", false, "", false
+	}
+	if isRootWildcardPath(cleaned) {
+		return host, isWildcardHost, "", true
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	return host, isWildcardHost, cleaned, true
+}
+
 // splitScopeHostPort splits a raw scope token into its hostname, its explicit
-// port and whether the token carries a path. A token with a path is not a bare
-// host.
+// port and whether the token covers the whole host (empty, "/", "/*", or "/**"
+// path). A token with a non-root subpath is not a bare host.
 func splitScopeHostPort(raw string) (host, port string, bareHost bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -198,7 +366,7 @@ func splitScopeHostPort(raw string) (host, port string, bareHost bool) {
 		if err != nil || u.Host == "" {
 			return "", "", false
 		}
-		if p := strings.TrimSpace(u.EscapedPath()); p != "" && p != "/" {
+		if p := strings.TrimSpace(u.EscapedPath()); !isRootWildcardPath(p) {
 			return "", "", false
 		}
 		h, pt := splitHostPort(u.Host)
@@ -206,12 +374,16 @@ func splitScopeHostPort(raw string) (host, port string, bareHost bool) {
 	}
 	// No scheme: split off a path by hand.
 	if i := strings.Index(raw, "/"); i >= 0 {
-		if p := strings.Trim(raw[i:], "/"); p != "" {
+		pathPart := raw[i:]
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		if !isRootWildcardPath(pathPart) {
 			return "", "", false
 		}
 		raw = raw[:i]
 	}
-	if i := strings.Index(raw, "?"); i >= 0 {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
 		raw = raw[:i]
 	}
 	h, pt := splitHostPort(raw)
@@ -255,22 +427,27 @@ func normalizeWatchHost(raw string) (WatchScopeHost, bool) {
 	return WatchScopeHost{Value: value, Host: host, Port: port}, true
 }
 
-// matchWatchHost finds the eligible entry that covers a discovered host.
+// matchWatchHost finds the eligible whole-host entry that covers a discovered host.
 //
-// An exact match wins over a wildcard match. A wildcard "*.<base>" covers
-// "a.<base>" and "a.b.<base>" but NOT the apex "<base>". The port never blocks
-// a match: it is stripped for matching, so a program asset "example.com:8443"
-// still covers the host "example.com".
+// An exact match wins over a wildcard match. A wildcard "*.<base>" covers both
+// the apex "<base>" and descendants ("a.<base>", "a.b.<base>"). Subpath-scoped
+// entries (PathPrefix != "") are skipped so a subpath-only program never
+// accidentally approves the whole host for unrelated paths. The port never
+// blocks a match: it is stripped for matching, so a program asset
+// "example.com:8443" still covers the host "example.com".
 func matchWatchHost(entries []WatchScopeEntry, host WatchScopeHost) (WatchScopeEntry, bool) {
 	var wildcardHit WatchScopeEntry
 	var wildcardOK bool
 	for _, e := range entries {
+		if e.PathPrefix != "" {
+			continue
+		}
 		if e.IsWildcard {
 			base := strings.TrimSuffix(e.host, ".")
-			if base == "" || host.Host == base {
-				continue // a wildcard never covers the apex
+			if base == "" {
+				continue
 			}
-			if strings.HasSuffix(host.Host, "."+base) {
+			if host.Host == base || strings.HasSuffix(host.Host, "."+base) {
 				if !wildcardOK {
 					wildcardHit = e
 					wildcardOK = true
@@ -284,6 +461,26 @@ func matchWatchHost(entries []WatchScopeEntry, host WatchScopeHost) (WatchScopeE
 		}
 	}
 	return wildcardHit, wildcardOK
+}
+
+// pathMatchesPrefix reports whether urlPath falls under prefix on a path-segment
+// boundary. Trailing wildcard globs on urlPath are stripped before comparison.
+func pathMatchesPrefix(urlPath, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	urlPath = stripPathWildcardSuffix(strings.TrimSpace(urlPath))
+	if urlPath == "" {
+		return false
+	}
+	if !strings.HasPrefix(urlPath, "/") {
+		urlPath = "/" + urlPath
+	}
+	base := strings.TrimSuffix(prefix, "/")
+	if base == "" {
+		return true
+	}
+	return urlPath == base || strings.HasPrefix(urlPath, base+"/")
 }
 
 // IsWatchScopeHostEligible reports whether a discovered host is inside the
@@ -331,9 +528,10 @@ func IsWatchScopeHostEligibleE(ctx context.Context, db *database.DB, targetID, r
 	return ok, programID, assetID, nil
 }
 
-// HostMatchesWatchScope applies exact and wildcard program rules to raw. A
-// bare exact host covers only the apex; a *.base rule covers descendants but
-// not the apex itself.
+// HostMatchesWatchScope applies exact whole-host and wildcard program rules to
+// raw. A bare exact host covers only itself; a *.base rule covers both the apex
+// base and its descendants. Subpath-scoped entries (PathPrefix != "") never
+// match via HostMatchesWatchScope.
 func HostMatchesWatchScope(entries []WatchScopeEntry, raw string) (string, string, bool) {
 	host, ok := normalizeWatchHost(raw)
 	if !ok {
@@ -346,6 +544,73 @@ func HostMatchesWatchScope(entries []WatchScopeEntry, raw string) (string, strin
 	return entry.ProgramID, entry.AssetID, true
 }
 
+// URLMatchesWatchScope reports whether rawURL (a full URL, schemeless
+// host/path, or bare host) is covered by entries, including whole-host rules,
+// wildcard rules (apex + descendants), and subpath-prefix rules
+// (PathPrefix != "").
+func URLMatchesWatchScope(entries []WatchScopeEntry, rawURL string) (programID, assetID string, ok bool) {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return "", "", false
+	}
+	var rawHost, urlPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "", "", false
+		}
+		rawHost, _ = splitHostPort(u.Host)
+		urlPath = u.Path
+	} else {
+		clean := raw
+		if i := strings.IndexAny(clean, "?#"); i >= 0 {
+			clean = clean[:i]
+		}
+		if i := strings.Index(clean, "/"); i >= 0 {
+			rawHost, _ = splitHostPort(clean[:i])
+			urlPath = clean[i:]
+		} else {
+			rawHost, _ = splitHostPort(clean)
+		}
+	}
+	rawHost = strings.TrimSuffix(strings.TrimSpace(rawHost), ".")
+	if rawHost == "" || strings.Contains(rawHost, "*") {
+		return "", "", false
+	}
+	ascii, err := idna.Lookup.ToASCII(rawHost)
+	if err != nil || ascii == "" {
+		return "", "", false
+	}
+	host := strings.ToLower(ascii)
+
+	var wildcardHit WatchScopeEntry
+	var wildcardOK bool
+	for _, e := range entries {
+		if e.IsWildcard {
+			base := strings.TrimSuffix(e.host, ".")
+			if base == "" {
+				continue
+			}
+			if host == base || strings.HasSuffix(host, "."+base) {
+				if e.PathPrefix == "" || pathMatchesPrefix(urlPath, e.PathPrefix) {
+					if !wildcardOK {
+						wildcardHit = e
+						wildcardOK = true
+					}
+				}
+			}
+			continue
+		}
+		if e.host == host && (e.PathPrefix == "" || pathMatchesPrefix(urlPath, e.PathPrefix)) {
+			return e.ProgramID, e.AssetID, true
+		}
+	}
+	if wildcardOK {
+		return wildcardHit.ProgramID, wildcardHit.AssetID, true
+	}
+	return "", "", false
+}
+
 // WildcardRootMatchesWatchScope reports whether raw (either "*.<apex>" or any
 // form NormalizeSubdomainWildcardApex accepts) is covered by a wildcard
 // WatchScopeEntry (e.IsWildcard && (e.host == apex || strings.HasSuffix(apex, "."+e.host))).
@@ -355,7 +620,7 @@ func WildcardRootMatchesWatchScope(entries []WatchScopeEntry, raw string) (strin
 		return "", "", false
 	}
 	for _, e := range entries {
-		if !e.IsWildcard {
+		if !e.IsWildcard || e.PathPrefix != "" {
 			continue
 		}
 		base := strings.ToLower(strings.TrimSuffix(e.host, "."))

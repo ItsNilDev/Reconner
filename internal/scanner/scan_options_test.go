@@ -37,27 +37,50 @@ func TestNoHostScopeBlocksEveryHost(t *testing.T) {
 }
 
 // TestStrictWatchScopeHonorsProgramBoundary proves that a breadth round uses
-// the eligibility matcher: an exact asset covers only its apex, while a wildcard
-// covers descendants but not the apex itself.
+// the eligibility matcher: an exact asset (including a subpath-scoped entry's
+// host) covers only its host, while a wildcard covers both its apex and its
+// descendants (unless explicitly excluded).
 func TestStrictWatchScopeHonorsProgramBoundary(t *testing.T) {
 	entries := []WatchScopeEntry{
 		{host: "exact.example.com"},
 		{host: "wild.example.org", IsWildcard: true},
+		{host: "www.glassdoor.com", PathPrefix: "/Salaries/"},
 	}
 	ctx := WithStrictWatchScope(context.Background(), entries)
 
 	cases := map[string]bool{
 		"exact.example.com":     true,
 		"a.exact.example.com":   false,
-		"wild.example.org":      false,
+		"wild.example.org":      true,
 		"a.wild.example.org":    true,
 		"a.b.wild.example.org":  true,
+		"www.glassdoor.com":     true,
+		"api.www.glassdoor.com": false,
 		"unrelated.example.net": false,
 	}
 	for host, want := range cases {
 		if got := hostInScope(ctx, host); got != want {
 			t.Errorf("hostInScope(%q)=%v, want %v", host, got, want)
 		}
+	}
+
+	// Explicit exclusion blocks the wildcard apex while keeping non-excluded descendants.
+	exclCtx := WithExclusions(ctx, ParseExclusions("wild.example.org"))
+	if hostInScope(exclCtx, "wild.example.org") {
+		t.Errorf("excluded wildcard apex must be out of scope")
+	}
+	if !hostInScope(exclCtx, "a.wild.example.org") {
+		t.Errorf("non-excluded descendant must remain in scope")
+	}
+}
+
+func TestDeferNewHostNotify(t *testing.T) {
+	ctx := context.Background()
+	if deferNewHostNotify(ctx) {
+		t.Fatal("deferNewHostNotify must default to false")
+	}
+	if !deferNewHostNotify(WithDeferNewHostNotify(ctx)) {
+		t.Fatal("WithDeferNewHostNotify must set deferNewHostNotify to true")
 	}
 }
 

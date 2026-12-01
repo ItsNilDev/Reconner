@@ -448,3 +448,86 @@ func TestLinkedSuspendedAndUnlistedWildcardsAreExcludedWhileUnlinkedKeepsDomains
 		t.Fatalf("unlinked manual breadth roots=%v, want %v", ulRoots, want)
 	}
 }
+
+func TestLinkedPathWildcardAndSubpathScopeHandling(t *testing.T) {
+	s := newTestScheduler(t)
+	ctx := context.Background()
+
+	for _, q := range []string{
+		`INSERT INTO targets(id,domain,watch_only) VALUES ('gd-t','api.fishbowlapp.com',1)`,
+		`INSERT INTO bounty_programs(id,provider,external_id,handle,name) VALUES ('gd-p','bugcrowd','gd-p','glassdoor-ogbb','Glassdoor')`,
+		`INSERT INTO project_programs(target_id,program_id,auto_sync) VALUES ('gd-t','gd-p',1)`,
+		`INSERT INTO bounty_program_assets(id,program_id,external_id,identifier,asset_type,is_wildcard,in_scope,eligible_submission,active) VALUES
+			('gd-pa1','gd-p','e1','https://api.fishbowlapp.com/*','api',0,1,1,1),
+			('gd-pa2','gd-p','e2','https://www.glassdoor.com/Salaries/*','url',0,1,1,1)`,
+		`INSERT INTO assets(id,target_id,name,value,kind,asset_type,approval_status) VALUES
+			('gd-a1','gd-t','','https://api.fishbowlapp.com/*','web','api','approved'),
+			('gd-a2','gd-t','','https://www.glassdoor.com/Salaries/*','web','url','approved')`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatalf("setup (%s): %v", q, err)
+		}
+	}
+
+	state, err := s.loadTaskScopeState(ctx, "gd-t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeds, err := s.loadProjectWebSeedsE(ctx, "gd-t", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"https://api.fishbowlapp.com/*", "https://www.glassdoor.com/Salaries/*"}; !reflect.DeepEqual(seeds, want) {
+		t.Fatalf("seeds = %v, want %v", seeds, want)
+	}
+	if err := s.validateScopeOverrideE(ctx, "gd-t", "https://api.fishbowlapp.com/*", state); err != nil {
+		t.Fatalf("validateScopeOverrideE(api.fishbowlapp.com/*) failed: %v", err)
+	}
+	if err := s.validateScopeOverrideE(ctx, "gd-t", "https://www.glassdoor.com/Salaries/*", state); err != nil {
+		t.Fatalf("validateScopeOverrideE(Salaries/*) failed: %v", err)
+	}
+	// Bare www.glassdoor.com must NOT be treated as whole-host eligible when only /Salaries/* is in scope.
+	if _, _, ok := scanner.HostMatchesWatchScope(state.entries, "www.glassdoor.com"); ok {
+		t.Fatal("HostMatchesWatchScope matched bare www.glassdoor.com for subpath-only /Salaries/*")
+	}
+	if _, _, ok := scanner.HostMatchesWatchScope(state.entries, "api.fishbowlapp.com"); !ok {
+		t.Fatal("HostMatchesWatchScope missed whole-host https://api.fishbowlapp.com/*")
+	}
+}
+
+func TestLinkedPureWildcardApexExecutesWithoutDeadGhostRow(t *testing.T) {
+	s := newTestScheduler(t)
+	ctx := context.Background()
+
+	for _, q := range []string{
+		`INSERT INTO targets(id,domain,watch_only) VALUES ('lv-t','*.api.louisvuitton.com',1)`,
+		`INSERT INTO bounty_programs(id,provider,external_id,handle,name) VALUES ('lv-p','bugcrowd','lv-p','lv','LV')`,
+		`INSERT INTO project_programs(target_id,program_id,auto_sync) VALUES ('lv-t','lv-p',1)`,
+		`INSERT INTO bounty_program_assets(id,program_id,external_id,identifier,asset_type,is_wildcard,in_scope,eligible_submission,active) VALUES
+			('lv-pa1','lv-p','e1','*.api.louisvuitton.com','wildcard',1,1,1,1)`,
+		`INSERT INTO assets(id,target_id,name,value,kind,asset_type,approval_status) VALUES
+			('lv-a1','lv-t','','*.api.louisvuitton.com','web','wildcard','approved')`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatalf("setup (%s): %v", q, err)
+		}
+	}
+
+	state, err := s.loadTaskScopeState(ctx, "lv-t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.allowsProjectHost(ctx, "api.louisvuitton.com") {
+		t.Fatal("allowsProjectHost rejected wildcard apex api.louisvuitton.com")
+	}
+	// http_probe-only task without subdomain_enum seeds the apex so it can be probed.
+	task, err := s.CreateTaskTyped("lv-t", []string{ModuleVerify}, 3, watchScanType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.executeTask(ctx, task.ID)
+	var seededApex int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subdomains WHERE target_id='lv-t' AND subdomain='api.louisvuitton.com'`).Scan(&seededApex); err != nil || seededApex != 1 {
+		t.Fatalf("seeded apex count=%d err=%v, want 1", seededApex, err)
+	}
+}

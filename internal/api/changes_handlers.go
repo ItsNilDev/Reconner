@@ -211,12 +211,12 @@ func (h *Handler) changesFeedQuery(r *http.Request, forcedTargetID string) (inne
 
 	filters := make([]string, 0, 12)
 	filterArgs = make([]any, 0, 12)
-	// The daily view admits only the four real signals: verified findings,
-	// new hosts/subdomains, program scope changes, and HTTP status transitions.
-	// Apply it before COUNT and LIMIT so pagination and Mark all read cannot
-	// hide behind a page of routine monitor diffs (A11).
+	// The daily view admits the core signals: new hosts/subdomains, program
+	// scope changes, HTTP status transitions, and technology changes (watch
+	// and monitor). Apply it before COUNT and LIMIT so pagination and Mark
+	// all read cannot hide behind a page of routine monitor diffs (A11).
 	if q.Get("default_view") == "1" {
-		filters = append(filters, `((x.source='watch' AND x.change_type='new_subdomain') OR (x.source IN ('watch','monitor') AND x.change_type IN ('status_change','http_change','page_change') AND x.status_old BETWEEN 100 AND 599 AND x.status_new BETWEEN 100 AND 599 AND x.status_old <> x.status_new) OR x.source = 'bounty' OR (x.source='notification' AND x.change_type='new_host'))`)
+		filters = append(filters, `((x.source='watch' AND x.change_type='new_subdomain') OR (x.source IN ('watch','monitor') AND x.change_type IN ('status_change','http_change','page_change') AND x.status_old BETWEEN 100 AND 599 AND x.status_new BETWEEN 100 AND 599 AND x.status_old <> x.status_new) OR (x.source IN ('watch','monitor') AND x.change_type='tech_change') OR x.source = 'bounty' OR (x.source='notification' AND x.change_type='new_host'))`)
 	}
 	if eventID := q.Get("event_id"); eventID != "" {
 		filters = append(filters, `x.id=?`)

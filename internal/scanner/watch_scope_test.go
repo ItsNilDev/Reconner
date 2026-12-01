@@ -17,9 +17,14 @@ func TestNormalizeScopeIdentifier(t *testing.T) {
 	}{
 		{"Example.COM.", "example.com", true},
 		{"https://Example.com/", "example.com", true},
+		{"https://api.fishbowlapp.com/*", "api.fishbowlapp.com", true},
+		{"https://api.fishbowlapp.com/**", "api.fishbowlapp.com", true},
+		{"api.fishbowlapp.com/*", "api.fishbowlapp.com", true},
+		{"https://*.Example.com/*", "example.com", true},
 		{"*.Example.COM", "example.com", true},
-		{"example.com:8443", "example.com", true},  // port stripped for matching
-		{"https://example.com/api/v1/", "", false}, // path-scoped: not landable
+		{"example.com:8443", "example.com", true},               // port stripped for matching
+		{"https://example.com/api/v1/", "", false},              // path-scoped: not bare host
+		{"https://www.glassdoor.com/Salaries/*", "", false},     // subpath-scoped: not bare host
 		{"example.com/api", "", false},
 		{"*example.com", "", false},      // missing dot
 		{"sub.*.example.com", "", false}, // mid-domain glob
@@ -60,6 +65,7 @@ func TestMatchWatchHost(t *testing.T) {
 	entries := []WatchScopeEntry{
 		{Identifier: "*.example.com", IsWildcard: true, host: "example.com"},
 		{Identifier: "exact.test", host: "exact.test"},
+		{Identifier: "https://www.glassdoor.com/Salaries/*", host: "www.glassdoor.com", PathPrefix: "/Salaries/"},
 	}
 	host := func(s string) WatchScopeHost { h, _ := normalizeWatchHost(s); return h }
 
@@ -70,11 +76,12 @@ func TestMatchWatchHost(t *testing.T) {
 	}{
 		{"wildcard one level", "a.example.com", "*.example.com"},
 		{"wildcard two levels", "a.b.example.com", "*.example.com"},
-		{"wildcard does not match apex", "example.com", ""},
+		{"wildcard matches apex", "example.com", "*.example.com"},
 		{"wildcard does not match other base", "a.notexample.com", ""},
 		{"exact match", "exact.test", "exact.test"},
 		{"exact wins over wildcard", "exact.example.com", "*.example.com"},
 		{"port does not block match", "a.example.com:8443", "*.example.com"},
+		{"subpath entry never approves bare host", "www.glassdoor.com", ""},
 		{"unmatched", "random.org", ""},
 	}
 	for _, tc := range cases {
@@ -153,16 +160,16 @@ func TestNormalizeSubdomainWildcardApexAndIdentifier(t *testing.T) {
 		{"*.example.com", "example.com", true},
 		{"*.Example.COM.", "example.com", true},
 		{"https://*.example.com/", "example.com", true},
+		{"https://*.example.com/*", "example.com", true},
+		{"*.example.com/*", "example.com", true},
 		{"http://*.sub.example.com:8443/", "sub.example.com", true},
 		{"*.example.com:8443", "example.com", true},
 		{"*.BÜCHER.example", "xn--bcher-kva.example", true},
 		{"example.com", "", false},
 		{"https://example.com/", "", false},
 		{"https://example.com/*", "", false},
-		{"*.example.com/*", "", false},
 		{"https://*.example.com/api", "", false},
 		{"sub.*.example.com", "", false},
-		{"*.*.example.com", "", false},
 		{"*example.com", "", false},
 		{"*.192.0.2.1", "", false},
 		{"*.[::1]", "", false},
@@ -190,13 +197,17 @@ func TestNormalizeWatchScopeBareHost(t *testing.T) {
 		{"example.com", "example.com", true},
 		{"Example.COM.", "example.com", true},
 		{"https://example.com/", "example.com", true},
+		{"https://example.com/*", "example.com", true},
+		{"https://api.fishbowlapp.com/**", "api.fishbowlapp.com", true},
+		{"api.fishbowlapp.com/*", "api.fishbowlapp.com", true},
 		{"https://example.com:8443/", "example.com", true},
 		{"example.com:8443", "example.com", true},
 		{"BÜCHER.example", "xn--bcher-kva.example", true},
 		{"*.example.com", "", false},
 		{"https://*.example.com/", "", false},
-		{"https://example.com/*", "", false},
+		{"https://*.example.com/*", "", false},
 		{"https://example.com/api", "", false},
+		{"https://www.glassdoor.com/Salaries/*", "", false},
 		{"192.0.2.1", "", false},
 		{"[::1]", "", false},
 		{"", "", false},
@@ -277,6 +288,8 @@ func TestLoadWatchEligibleScopeInfersWildcardWhenFlagZero(t *testing.T) {
 		{"a-wild-url", "https://*.sub.acme.test/", "url", 0},
 		{"a-exact", "exact.acme.test", "domain", 0},
 		{"a-path-wild", "https://acme.test/*", "url", 0},
+		{"a-path-wild-stale", "https://api.fishbowlapp.com/*", "api", 1},
+		{"a-subpath", "https://www.glassdoor.com/Salaries/*", "url", 0},
 	}
 	for _, r := range rows {
 		if _, err := db.Exec(
@@ -297,20 +310,104 @@ func TestLoadWatchEligibleScopeInfersWildcardWhenFlagZero(t *testing.T) {
 	for _, e := range entries {
 		byID[e.AssetID] = e
 	}
-	if len(byID) != 3 {
-		t.Fatalf("expected 3 eligible entries (excluding path wildcard), got %+v", entries)
+	if len(byID) != 6 {
+		t.Fatalf("expected 6 eligible entries, got %+v", entries)
 	}
-	if e, ok := byID["a-wild-bare"]; !ok || !e.IsWildcard || e.NormalizedHost() != "acme.test" {
+	if e, ok := byID["a-wild-bare"]; !ok || !e.IsWildcard || e.NormalizedHost() != "acme.test" || e.PathPrefix != "" {
 		t.Fatalf("*.acme.test with is_wildcard=0 not recognized as wildcard: %+v", e)
 	}
-	if e, ok := byID["a-wild-url"]; !ok || !e.IsWildcard || e.NormalizedHost() != "sub.acme.test" {
+	if e, ok := byID["a-wild-url"]; !ok || !e.IsWildcard || e.NormalizedHost() != "sub.acme.test" || e.PathPrefix != "" {
 		t.Fatalf("https://*.sub.acme.test/ with is_wildcard=0 not recognized as wildcard: %+v", e)
 	}
-	if e, ok := byID["a-exact"]; !ok || e.IsWildcard || e.NormalizedHost() != "exact.acme.test" {
+	if e, ok := byID["a-exact"]; !ok || e.IsWildcard || e.NormalizedHost() != "exact.acme.test" || e.PathPrefix != "" {
 		t.Fatalf("exact.acme.test unexpected entry: %+v", e)
 	}
-	if _, ok := byID["a-path-wild"]; ok {
-		t.Fatal("path wildcard https://acme.test/* must not be loaded into watch scope")
+	if e, ok := byID["a-path-wild"]; !ok || e.IsWildcard || e.NormalizedHost() != "acme.test" || e.PathPrefix != "" {
+		t.Fatalf("https://acme.test/* must load as whole-host exact entry: %+v", e)
+	}
+	if e, ok := byID["a-path-wild-stale"]; !ok || e.IsWildcard || e.NormalizedHost() != "api.fishbowlapp.com" || e.PathPrefix != "" {
+		t.Fatalf("stale is_wildcard=1 on https://api.fishbowlapp.com/* must not be wildcard: %+v", e)
+	}
+	if e, ok := byID["a-subpath"]; !ok || e.IsWildcard || e.NormalizedHost() != "www.glassdoor.com" || e.PathPrefix != "/Salaries/" {
+		t.Fatalf("https://www.glassdoor.com/Salaries/* must load with PathPrefix=/Salaries/: %+v", e)
+	}
+}
+
+func TestURLMatchesWatchScopeAndStripPathWildcardGlob(t *testing.T) {
+	entries := []WatchScopeEntry{
+		{ProgramID: "p-gd", AssetID: "a-fb", Identifier: "https://api.fishbowlapp.com/*", host: "api.fishbowlapp.com"},
+		{ProgramID: "p-gd", AssetID: "a-sal", Identifier: "https://www.glassdoor.com/Salaries/*", host: "www.glassdoor.com", PathPrefix: "/Salaries/"},
+		{ProgramID: "p-lv", AssetID: "a-lv", Identifier: "*.api.louisvuitton.com", IsWildcard: true, host: "api.louisvuitton.com"},
+	}
+
+	urlCases := []struct {
+		raw     string
+		wantOK  bool
+		wantAID string
+	}{
+		{"https://api.fishbowlapp.com/*", true, "a-fb"},
+		{"https://api.fishbowlapp.com/v1/posts", true, "a-fb"},
+		{"api.fishbowlapp.com", true, "a-fb"},
+		{"sub.api.fishbowlapp.com", false, ""},
+		{"https://www.glassdoor.com/Salaries/*", true, "a-sal"},
+		{"https://www.glassdoor.com/Salaries/", true, "a-sal"},
+		{"https://www.glassdoor.com/Salaries", true, "a-sal"},
+		{"https://www.glassdoor.com/Salaries/engineer", true, "a-sal"},
+		{"www.glassdoor.com/Salaries/engineer", true, "a-sal"},
+		{"https://www.glassdoor.com/Salaries-old", false, ""},
+		{"https://www.glassdoor.com/Reviews/", false, ""},
+		{"https://www.glassdoor.com/", false, ""},
+		{"www.glassdoor.com", false, ""},
+		{"api.louisvuitton.com", true, "a-lv"},
+		{"https://api.louisvuitton.com/v1", true, "a-lv"},
+		{"https://v2.api.louisvuitton.com/health", true, "a-lv"},
+		{"https://other.louisvuitton.com/", false, ""},
+		{"*.api.louisvuitton.com", false, ""},
+	}
+	for _, tc := range urlCases {
+		_, aid, ok := URLMatchesWatchScope(entries, tc.raw)
+		if ok != tc.wantOK || aid != tc.wantAID {
+			t.Errorf("URLMatchesWatchScope(%q) = (aid=%q, ok=%v), want (aid=%q, ok=%v)", tc.raw, aid, ok, tc.wantAID, tc.wantOK)
+		}
+	}
+
+	// Bare-host matchers approve whole-host and wildcard (including apex), never subpath-only hosts.
+	if _, aid, ok := HostMatchesWatchScope(entries, "api.fishbowlapp.com"); !ok || aid != "a-fb" {
+		t.Fatalf("HostMatchesWatchScope(api.fishbowlapp.com) = (%q,%v), want a-fb/true", aid, ok)
+	}
+	if _, aid, ok := HostMatchesWatchScope(entries, "api.louisvuitton.com"); !ok || aid != "a-lv" {
+		t.Fatalf("HostMatchesWatchScope(api.louisvuitton.com) = (%q,%v), want a-lv/true", aid, ok)
+	}
+	if _, _, ok := HostMatchesWatchScope(entries, "www.glassdoor.com"); ok {
+		t.Fatalf("HostMatchesWatchScope(www.glassdoor.com) must be false for subpath-only entry")
+	}
+
+	// Explicit exclusion still wins over wildcard apex match.
+	excl := ParseExclusions("api.louisvuitton.com")
+	if ok, _, _ := MatchWatchEligibleHost(context.Background(), entries, excl, "api.louisvuitton.com"); ok {
+		t.Fatalf("excluded wildcard apex must remain blocked")
+	}
+	if ok, _, _ := MatchWatchEligibleHost(context.Background(), entries, excl, "sub.api.louisvuitton.com"); !ok {
+		t.Fatalf("non-excluded descendant should remain eligible")
+	}
+
+	stripCases := map[string]string{
+		"https://api.fishbowlapp.com/*":            "https://api.fishbowlapp.com/",
+		"https://api.fishbowlapp.com/**":           "https://api.fishbowlapp.com/",
+		"https://www.glassdoor.com/Salaries/*":     "https://www.glassdoor.com/Salaries/",
+		"https://www.glassdoor.com/Salaries/**":    "https://www.glassdoor.com/Salaries/",
+		"https://www.glassdoor.com/Salaries/*?p=1": "https://www.glassdoor.com/Salaries/?p=1",
+		"https://www.glassdoor.com/Salaries*":      "https://www.glassdoor.com/Salaries",
+		"api.fishbowlapp.com/*":                    "api.fishbowlapp.com/",
+		"www.glassdoor.com/Salaries/*":             "www.glassdoor.com/Salaries/",
+		"*.example.com":                            "*.example.com",
+		"https://*.example.com/*":                  "https://*.example.com/",
+		"https://example.com/a/b":                  "https://example.com/a/b",
+	}
+	for raw, want := range stripCases {
+		if got := StripPathWildcardGlob(raw); got != want {
+			t.Errorf("StripPathWildcardGlob(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

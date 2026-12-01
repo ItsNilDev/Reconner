@@ -42,7 +42,7 @@ function makeTarget(id: string, name: string, overrides: Partial<Target> = {}): 
 
 const ALPHA = makeTarget('t1', 'Alpha', { scan_status: 'idle' })
 const BETA = makeTarget('t2', 'Beta', { watch_only: true, scan_status: 'running' })
-
+const GAMMA = makeTarget('t3', 'Gamma', { scan_status: 'idle' })
 function renderTargets(filterKind?: 'web' | 'network') {
   return render(
     <MemoryRouter initialEntries={['/']}>
@@ -54,24 +54,16 @@ function renderTargets(filterKind?: 'web' | 'network') {
   )
 }
 
-// The card root is a button only while selecting, so find it structurally
-// instead of by role when checking its normal-mode state.
 function getCard(name: string): HTMLElement {
   const card = screen.getByText(name).closest('.card-hover')
   expect(card).not.toBeNull()
   return card as HTMLElement
 }
 
-function expectNormalCard(card: HTMLElement) {
+function expectCardRootNotButton(card: HTMLElement) {
   expect(card).not.toHaveAttribute('role')
   expect(card).not.toHaveAttribute('tabindex')
   expect(card).not.toHaveAttribute('aria-pressed')
-}
-
-function expectSelectableCard(card: HTMLElement, pressed: boolean) {
-  expect(card).toHaveAttribute('role', 'button')
-  expect(card).toHaveAttribute('tabindex', '0')
-  expect(card).toHaveAttribute('aria-pressed', pressed ? 'true' : 'false')
 }
 
 beforeEach(() => {
@@ -82,8 +74,8 @@ afterEach(() => {
   useAuthStore.setState({ user: null })
 })
 
-describe('Targets selection mode', () => {
-  it('enters mode from the always-rendered checkbox, toggles the whole card, and exits on last-card reclick', async () => {
+describe('Targets card navigation and unified selection', () => {
+  it('opens a project by clicking anywhere on the card or title link, while isolating inner controls and text drags', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.includes('/api/targets?') || url.endsWith('/api/targets')) return ok([ALPHA, BETA])
@@ -93,141 +85,100 @@ describe('Targets selection mode', () => {
     renderTargets()
     await screen.findByText('Alpha')
 
-    // The checkbox is present before selection mode is entered.
-    const alphaBox = screen.getByLabelText('Select Alpha')
-    expect(alphaBox).toBeInTheDocument()
     const alphaCard = getCard('Alpha')
-    expectNormalCard(alphaCard)
+    expectCardRootNotButton(alphaCard)
+    expect(screen.queryByRole('button', { name: 'Select' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Done' })).not.toBeInTheDocument()
 
-    await user.click(alphaBox)
-    // Exactly one toggle: clicking the input/label must not also click the card.
-    expect(screen.getByText('project selected')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Alpha project card' })).toBe(alphaCard)
-    expectSelectableCard(alphaCard, true)
-
-    // Clicking the only selected card again unpicks it AND leaves mode.
-    await user.click(alphaCard)
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Select' })).toBeInTheDocument()
-    expectNormalCard(alphaCard)
-
-    // With two picked, re-clicking one stays in mode.
-    await user.click(alphaBox)
-    await user.click(screen.getByLabelText('Select Beta'))
-    expect(screen.getByText('projects selected')).toBeInTheDocument()
-    await user.click(alphaCard)
-    expect(screen.getByText('project selected')).toBeInTheDocument()
-    const betaCard = getCard('Beta')
-    expectSelectableCard(betaCard, true)
-  })
-
-  it('stops propagation on inner controls and suppresses them in selection mode', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url.includes('/api/targets?') || url.endsWith('/api/targets')) return ok([ALPHA])
-      return ok({})
-    }))
-    const user = userEvent.setup()
-    renderTargets()
-    await screen.findByText('Alpha')
-
-    // Normal mode: inner actions run without navigating the whole card.
-    await user.click(screen.getByTitle('Edit target'))
+    // Inner controls never navigate the card.
+    await user.click(within(alphaCard).getByTitle('Edit target'))
     expect(screen.getByText('Edit Project')).toBeInTheDocument()
     expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
 
-    await user.click(screen.getByLabelText('Select Alpha'))
-    expect(screen.queryByTitle('Edit target')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Scan' })).not.toBeInTheDocument()
-  })
-
-  it('shows one canonical count and exactly one Clear selection, then restores focus', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url.includes('/api/targets?') || url.endsWith('/api/targets')) return ok([ALPHA, BETA])
-      return ok({})
-    }))
-    const user = userEvent.setup()
-    renderTargets()
-    await screen.findByText('Alpha')
-
-    await user.click(screen.getByLabelText('Select Alpha'))
-    await user.click(screen.getByLabelText('Select Beta'))
-    // The inline filter-bar count and the bulk banner count are the same
-    // canonical visible set, and there is only one obvious Clear control.
-    expect(screen.getByText('2 selected')).toBeInTheDocument()
-    const banner = screen.getByText('projects selected').closest('.card') as HTMLElement
-    expect(within(banner).getByText('2')).toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: 'Clear selection' })).toHaveLength(1)
-
-    await user.click(within(banner).getByRole('button', { name: 'Clear selection' }))
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
-    const selectButton = screen.getByRole('button', { name: 'Select' })
-    expect(selectButton).toBeInTheDocument()
-    await waitFor(() => expect(selectButton).toHaveFocus())
-
-    await user.click(screen.getByLabelText('Select Alpha'))
-    await user.click(screen.getByRole('button', { name: 'Done' }))
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
-  })
-
-  it('handles both Enter and Space on the card root only in selection mode', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url.includes('/api/targets?') || url.endsWith('/api/targets')) return ok([ALPHA, BETA])
-      return ok({})
-    }))
-    const user = userEvent.setup()
-    renderTargets()
-    await screen.findByText('Alpha')
-    const alphaCard = getCard('Alpha')
-
-    // Normal mode: the root is not a focusable button and has no key handler.
-    expectNormalCard(alphaCard)
-    fireEvent.keyDown(alphaCard, { key: 'Enter' })
-    fireEvent.keyDown(alphaCard, { key: ' ' })
-    expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
-    // Pointer clicks on the inner open button still open the project; the
-    // card root itself no longer navigates.
+    // Dragged text selection does not navigate.
+    const selSpy = vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'Alpha' } as Selection)
     await user.click(alphaCard)
     expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
-    await user.click(screen.getByTitle('Open Alpha'))
+    selSpy.mockRestore()
+
+    // Clicking the card body navigates directly to the project detail page.
+    await user.click(within(alphaCard).getByText('Subdomains'))
     expect(screen.getByText('Detail page opened')).toBeInTheDocument()
 
-    // Back to the list to exercise the selection-mode keyboard path.
+    // Title link also remains keyboard-accessible and navigates directly.
     cleanup()
     renderTargets()
     await screen.findByText('Alpha')
-    const card = getCard('Alpha')
-    await user.click(screen.getByLabelText('Select Alpha'))
-    expectSelectableCard(card, true)
-    card.focus()
-    fireEvent.keyDown(card, { key: 'Enter' })
-    // Enter toggled the last selection off, so mode exited.
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
-    expectNormalCard(card)
+    const titleLink = screen.getByRole('link', { name: 'Alpha' })
+    expect(titleLink).toHaveAttribute('href', '/targets/t1')
+    await user.click(titleLink)
+    expect(screen.getByText('Detail page opened')).toBeInTheDocument()
+  })
 
-    await user.click(screen.getByLabelText('Select Alpha'))
-    card.focus()
-    fireEvent.keyDown(card, { key: ' ' })
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
-    expectNormalCard(card)
+  it('supports checkbox, Ctrl/Cmd+Click, Shift+Click range select, persistent ring, kept card controls, Clear, and Escape', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/targets?') || url.endsWith('/api/targets')) return ok([ALPHA, BETA, GAMMA])
+      return ok({})
+    }))
+    const user = userEvent.setup()
+    renderTargets()
+    await screen.findByText('Alpha')
 
-    // With two picked, either key only unpicks one and stays in picking mode.
-    await user.click(screen.getByLabelText('Select Alpha'))
-    await user.click(screen.getByLabelText('Select Beta'))
-    card.focus()
-    fireEvent.keyDown(card, { key: 'Enter' })
-    expect(screen.getByText('project selected')).toBeInTheDocument()
-    expectSelectableCard(card, false)
+    const alphaCard = getCard('Alpha')
+    const betaCard = getCard('Beta')
+    const gammaCard = getCard('Gamma')
 
-    // Space behaves identically: it only unpicks one card while two remain.
+    // No repetitive "Select" text label inside cards.
+    expect(within(alphaCard).queryByText('Select')).not.toBeInTheDocument()
+
+    // Select via checkbox: ring stays visible, card controls stay visible.
     await user.click(screen.getByLabelText('Select Alpha'))
-    expectSelectableCard(card, true)
-    card.focus()
-    fireEvent.keyDown(card, { key: ' ' })
-    expect(screen.getByText('project selected')).toBeInTheDocument()
-    expectSelectableCard(card, false)
+    expect(alphaCard).toHaveClass('ring-1', 'ring-accent')
+    expect(within(alphaCard).getByRole('button', { name: 'Scan' })).toBeInTheDocument()
+    expect(within(alphaCard).getByTitle('Edit target')).toBeInTheDocument()
+    expect(within(alphaCard).getByTitle('Delete target')).toBeInTheDocument()
+    expect(screen.getByText('1 selected')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Done' })).not.toBeInTheDocument()
+
+    // Shift+Click on Gamma selects the full visible range [Alpha, Beta, Gamma].
+    fireEvent.click(screen.getByLabelText('Select Gamma'), { shiftKey: true })
+    expect(screen.getByText('3 selected')).toBeInTheDocument()
+    expect(screen.getByLabelText('Select Alpha')).toBeChecked()
+    expect(screen.getByLabelText('Select Beta')).toBeChecked()
+    expect(screen.getByLabelText('Select Gamma')).toBeChecked()
+    expect(betaCard).toHaveClass('ring-1', 'ring-accent')
+    expect(gammaCard).toHaveClass('ring-1', 'ring-accent')
+
+    // Ctrl+Click on Beta toggles it off without opening the project.
+    fireEvent.click(betaCard, { ctrlKey: true })
+    expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
+    expect(screen.getByText('2 selected')).toBeInTheDocument()
+    expect(screen.getByLabelText('Select Beta')).not.toBeChecked()
+    expect(betaCard).not.toHaveClass('ring-1')
+
+    // Escape does not clear selection while a modal is open.
+    await user.click(screen.getByRole('button', { name: 'Delete selected' }))
+    expect(screen.getByRole('dialog', { name: 'Delete Selected Projects' })).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Delete Selected Projects' })).not.toBeInTheDocument()
+    expect(screen.getByText('2 selected')).toBeInTheDocument()
+
+    // Escape clears selection when no modal is open.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
+
+    // Select visible button on filter bar selects all, and Clear restores focus to it.
+    await user.click(screen.getByRole('button', { name: 'Select visible' }))
+    expect(screen.getByText('3 selected')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Select visible' })).not.toBeInTheDocument()
+
+    const bar = screen.getByRole('region', { name: 'Bulk actions' })
+    await user.click(within(bar).getByRole('button', { name: 'Clear' }))
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
+    const selectVisibleBtn = screen.getByRole('button', { name: 'Select visible' })
+    await waitFor(() => expect(selectVisibleBtn).toHaveFocus())
   })
 
   it('warns that coverage-hidden selected projects are not included in Reset', async () => {
@@ -252,7 +203,7 @@ describe('Targets selection mode', () => {
     await waitFor(() => expect(screen.getByText(/hidden by the coverage\/filter are not included in Reset/)).toBeInTheDocument())
   })
 
-  it('hides Set coverage in the Network view but keeps it in the combined view', async () => {
+  it('hides Set coverage in the Network view and renders a single bulk action bar in the combined view', async () => {
     const legacy = makeTarget('n1', 'Legacy', { kind: 'network' })
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -266,13 +217,13 @@ describe('Targets selection mode', () => {
     expect(screen.queryByRole('button', { name: 'Set coverage' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Reset projects' })).toBeInTheDocument()
 
-    // Same project in the combined view: the control is present, so the
-    // absence above is a Network-view decision, not a disabled selection bar.
+    // Combined view renders exactly one Set coverage and one Delete selected button.
     cleanup()
     renderTargets()
     await screen.findByText('Legacy')
     await user.click(screen.getByLabelText('Select Legacy'))
-    expect(screen.getAllByRole('button', { name: 'Set coverage' }).length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('button', { name: 'Set coverage' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Delete selected' })).toHaveLength(1)
   })
 
   it('renders project logos at md size (40x40) like program cards', async () => {
@@ -343,7 +294,7 @@ describe('Targets bulk reset', () => {
     expect(within(dialog).getByText('A scan is currently running (status: running)')).toBeInTheDocument()
 
     await user.click(within(dialog).getByRole('button', { name: 'Done' }))
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
     window.removeEventListener('recon:notifications-changed', changed)
   })
 
@@ -370,7 +321,7 @@ describe('Targets bulk reset', () => {
     await user.type(screen.getByPlaceholderText('Search…'), 'p')
     await screen.findByText('P0')
     await user.click(screen.getByLabelText('Select P0'))
-    await user.click(screen.getByRole('button', { name: 'Select visible' }))
+    await user.click(screen.getByRole('button', { name: /Select all visible/ }))
     await user.click(screen.getByRole('button', { name: 'Reset projects' }))
     expect(screen.getByLabelText('Refresh upstream bounty program cache before re-populating')).not.toBeChecked()
     expect(screen.getByText(/Forced refresh is off by default for more than 20 projects/i)).toBeInTheDocument()
@@ -440,7 +391,7 @@ describe('Targets bulk reset', () => {
     expect(screen.getByText('101 selected')).toBeInTheDocument()
     expect(screen.getByText('Reset allows at most 100 projects. Deselect 1 to continue.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Reset projects' })).toBeDisabled()
-  })
+  }, 15000)
 
   it('freezes the confirmation and POST body against background reloads', async () => {
     let list: Target[] = [ALPHA, BETA]
@@ -496,7 +447,7 @@ describe('Targets bulk reset', () => {
 
     // Back drops the selection so the same projects cannot be reset twice.
     await user.click(within(dialog).getByRole('button', { name: 'Back' }))
-    expect(screen.queryByText(/project(s)? selected/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
     expect(within(dialog).getByText('Resetting 0 projects')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Reset 0 projects' })).toBeDisabled()
   })

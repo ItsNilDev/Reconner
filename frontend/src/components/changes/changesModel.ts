@@ -1,5 +1,7 @@
 import { diffWordsWithSpace } from 'diff'
-import type { ChangeCategory, ChangeEntry } from '../../types'
+import type { ChangeCategory, ChangeEntry, NewHostEntry } from '../../types'
+
+export type { NewHostEntry } from '../../types'
 
 export type ChangeTabFilter = 'all' | 'hosts' | 'status' | 'title' | 'tech' | 'scope' | 'security_js'
 
@@ -54,15 +56,204 @@ export function categoryForChangeType(changeType: string): ChangeCategory {
   return 'http'
 }
 
-// changeHosts returns the new-host names stored on a new_subdomain ChangeEntry.
-// Returns null for any other change type, missing metadata, or a non-string
-// hosts value so callers can keep the prior count-only rendering.
+export function isNewHostChangeType(changeType: string | undefined): boolean {
+  return changeType === 'new_subdomain' || changeType === 'new_host'
+}
+
+function urlMatchesHost(rawUrl: string | undefined, host: string): boolean {
+  if (!rawUrl) return false
+  const trimmed = rawUrl.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return false
+  try {
+    return new URL(trimmed).hostname.toLowerCase() === host.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function parseStatusNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function parseNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
+}
+
+// extractHostEntriesFromMeta parses per-host rows from either the consolidated
+// metadata.entries format or legacy metadata.members / metadata.hosts payloads.
+export function extractHostEntriesFromMeta(
+  metadata: Record<string, unknown> | undefined,
+  fallbackSeverity = 'info',
+  fallbackUrl?: string,
+): { entries: NewHostEntry[]; total: number; truncated: boolean } {
+  if (!metadata) return { entries: [], total: 0, truncated: false }
+  const out: NewHostEntry[] = []
+  const byKey = new Map<string, number>()
+
+  const push = (candidate: NewHostEntry) => {
+    const host = candidate.host.trim()
+    if (!host) return
+    const key = host.toLowerCase()
+    const existingIdx = byKey.get(key)
+    if (existingIdx !== undefined) {
+      const prev = out[existingIdx]
+      if ((!prev.status || prev.status <= 0) && candidate.status && candidate.status > 0) {
+        out[existingIdx] = {
+          ...prev,
+          status: candidate.status,
+          url: prev.url || candidate.url,
+          title: prev.title || candidate.title,
+          server: prev.server || candidate.server,
+        }
+      }
+      return
+    }
+    byKey.set(key, out.length)
+    out.push({ ...candidate, host })
+  }
+
+  const rowStatus = parseStatusNumber(metadata.status)
+  const rowTitle = parseNonEmptyString(metadata.title)
+  const rowServer = parseNonEmptyString(metadata.server)
+  const rowSeverity = parseNonEmptyString(fallbackSeverity) || 'info'
+
+  if (Array.isArray(metadata.entries)) {
+    for (const raw of metadata.entries) {
+      if (!raw || typeof raw !== 'object') continue
+      const e = raw as Record<string, unknown>
+      const host = parseNonEmptyString(e.host)
+      if (!host) continue
+      const entry: NewHostEntry = {
+        host,
+        severity: parseNonEmptyString(e.severity) || rowSeverity,
+      }
+      const url = parseNonEmptyString(e.url)
+      if (url) entry.url = url
+      const status = parseStatusNumber(e.status)
+      if (status !== undefined) entry.status = status
+      const title = parseNonEmptyString(e.title)
+      if (title) entry.title = title
+      const server = parseNonEmptyString(e.server)
+      if (server) entry.server = server
+      push(entry)
+    }
+  }
+
+  if (out.length === 0 && Array.isArray(metadata.members)) {
+    for (const raw of metadata.members) {
+      if (!raw || typeof raw !== 'object') continue
+      const m = raw as Record<string, unknown>
+      const host = parseNonEmptyString(m.host)
+      if (!host) continue
+      const entry: NewHostEntry = {
+        host,
+        severity: parseNonEmptyString(m.severity) || rowSeverity,
+      }
+      const url = parseNonEmptyString(m.url) || (urlMatchesHost(fallbackUrl, host) ? fallbackUrl!.trim() : undefined)
+      if (url) entry.url = url
+      const status = parseStatusNumber(m.status) ?? rowStatus
+      if (status !== undefined) entry.status = status
+      const title = parseNonEmptyString(m.title) || rowTitle
+      if (title) entry.title = title
+      const server = parseNonEmptyString(m.server) || rowServer
+      if (server) entry.server = server
+      push(entry)
+    }
+  }
+
+  if (out.length === 0 && Array.isArray(metadata.hosts)) {
+    for (const raw of metadata.hosts) {
+      const host = parseNonEmptyString(raw)
+      if (!host) continue
+      const entry: NewHostEntry = { host, severity: rowSeverity }
+      if (urlMatchesHost(fallbackUrl, host)) entry.url = fallbackUrl!.trim()
+      if (rowStatus !== undefined) entry.status = rowStatus
+      if (rowTitle) entry.title = rowTitle
+      if (rowServer) entry.server = rowServer
+      push(entry)
+    }
+  }
+
+  const metaTotal = typeof metadata.total === 'number' && Number.isFinite(metadata.total) ? metadata.total : 0
+  const total = Math.max(out.length, metaTotal)
+  const truncated = metadata.truncated === true || total > out.length
+  return { entries: out, total, truncated }
+}
+
+// changeHosts returns the new-host names stored on a new_subdomain / new_host
+// ChangeEntry. Returns null for any other change type, missing metadata, or a
+// non-string hosts value so callers can keep the prior count-only rendering.
 export function changeHosts(item: Pick<ChangeEntry, 'change_type' | 'metadata'>): string[] | null {
-  if (item.change_type !== 'new_subdomain' && item.change_type !== 'new_host') return null
+  if (!isNewHostChangeType(item.change_type)) return null
   const hosts = item.metadata?.hosts
-  if (!Array.isArray(hosts)) return null
-  const out = hosts.filter((h): h is string => typeof h === 'string' && h.length > 0)
-  return out.length > 0 ? out : null
+  if (Array.isArray(hosts)) {
+    const out = hosts.filter((h): h is string => typeof h === 'string' && h.length > 0)
+    if (out.length > 0) return out
+  }
+  const entries = item.metadata?.entries
+  if (Array.isArray(entries)) {
+    const out = entries
+      .map(e => (e && typeof e === 'object' ? parseNonEmptyString((e as Record<string, unknown>).host) : undefined))
+      .filter((h): h is string => Boolean(h))
+    if (out.length > 0) return out
+  }
+  return null
+}
+
+// changeHostEntries consolidates new-host entries across one or more ChangeEntry
+// rows (supporting both new metadata.entries and legacy metadata.members/hosts),
+// deduplicated by host name.
+export function changeHostEntries(
+  items: readonly (Pick<ChangeEntry, 'change_type' | 'metadata' | 'severity'> & { url?: string })[],
+): NewHostEntry[] {
+  const out: NewHostEntry[] = []
+  const byKey = new Map<string, number>()
+  for (const item of items) {
+    if (!isNewHostChangeType(item.change_type)) continue
+    const { entries } = extractHostEntriesFromMeta(item.metadata, item.severity, item.url)
+    for (const entry of entries) {
+      const key = entry.host.toLowerCase()
+      const existingIdx = byKey.get(key)
+      if (existingIdx !== undefined) {
+        const prev = out[existingIdx]
+        if ((!prev.status || prev.status <= 0) && entry.status && entry.status > 0) {
+          out[existingIdx] = {
+            ...prev,
+            status: entry.status,
+            url: prev.url || entry.url,
+            title: prev.title || entry.title,
+            server: prev.server || entry.server,
+          }
+        }
+        continue
+      }
+      byKey.set(key, out.length)
+      out.push(entry)
+    }
+  }
+  return out
+}
+
+// summarizeNewHosts returns deduplicated entries plus the aggregate total and
+// truncation flag across consolidated new-host items.
+export function summarizeNewHosts(
+  items: readonly (Pick<ChangeEntry, 'change_type' | 'metadata' | 'severity'> & { url?: string })[],
+): { entries: NewHostEntry[]; total: number; truncated: boolean } {
+  const entries = changeHostEntries(items)
+  let extra = 0
+  let truncated = false
+  for (const item of items) {
+    if (!isNewHostChangeType(item.change_type)) continue
+    const parsed = extractHostEntriesFromMeta(item.metadata, item.severity, item.url)
+    if (parsed.total > parsed.entries.length) {
+      extra += parsed.total - parsed.entries.length
+    }
+    if (parsed.truncated) truncated = true
+  }
+  const total = entries.length + extra
+  return { entries, total, truncated: truncated || total > entries.length }
 }
 
 export type ChangeBadgeVariant = 'critical' | 'high' | 'medium' | 'low' | 'info'

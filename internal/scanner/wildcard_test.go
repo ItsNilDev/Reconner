@@ -215,3 +215,35 @@ func TestResolverServerAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestWildcardProfileDoesNotFilterApexDomain(t *testing.T) {
+	profile := &wildcardProfile{
+		apexDomain: "api.louisvuitton.com",
+		apex: wildcardZone{
+			ips:    map[string]bool{"203.0.113.10": true},
+			cnames: map[string]bool{"cdn.louisvuitton.com": true},
+		},
+	}
+
+	// The apex itself may legitimately share an IP or CNAME target with *.apex.
+	if got := profile.firstNonWildcardIP("api.louisvuitton.com", []string{"203.0.113.10"}); got != "203.0.113.10" {
+		t.Fatalf("apex domain must not be filtered by apex wildcard IP, got %q", got)
+	}
+	if got := profile.firstNonWildcardIP("API.LouisVuitton.com.", []string{"203.0.113.10"}); got != "203.0.113.10" {
+		t.Fatalf("apex domain check must be case/dot insensitive, got %q", got)
+	}
+	if profile.overlapsWildcardIPs("api.louisvuitton.com", []string{"203.0.113.10"}) {
+		t.Fatal("overlapsWildcardIPs must return false for apex domain")
+	}
+	if profile.isWildcardCNAME("api.louisvuitton.com", "cdn.louisvuitton.com") {
+		t.Fatal("isWildcardCNAME must return false for apex domain")
+	}
+
+	// Strict descendants under *.apex are still filtered normally.
+	if got := profile.firstNonWildcardIP("random.api.louisvuitton.com", []string{"203.0.113.10"}); got != "" {
+		t.Fatalf("descendant matching apex wildcard IP must still be rejected, got %q", got)
+	}
+	if !profile.isWildcardCNAME("random.api.louisvuitton.com", "cdn.louisvuitton.com") {
+		t.Fatal("descendant matching apex wildcard CNAME must still be rejected")
+	}
+}

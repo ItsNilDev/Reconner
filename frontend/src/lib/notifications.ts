@@ -27,15 +27,15 @@ export function onNotificationsChanged(handler: (source?: string) => void): () =
 // Shared bell navigation. Both TopBar and the Changes notifications panel use
 // the same mark-read call and route rules.
 
-// Only these types carry a bell change_id that equals a feed row id. New hosts,
-// findings and program notices use other identities, so an event deep link for
-// them would open an empty Changes view.
+// Only these types carry a bell change_id that equals a feed row id. Findings
+// and program notices use other identities, so an event deep link for them
+// would open an empty Changes view. Consolidated new_host rows handle event IDs
+// explicitly below (supporting both watch_round_changes IDs and deep bell IDs).
 const FEED_EVENT_TYPES = new Set([
   'status_change', 'http_change', 'page_change', 'tech_change',
   'redirect_change', 'content_change', 'js_change', 'css_change',
   'security_header_removed', 'header_regression', 'content_security_change',
 ])
-
 // Monitor/watch bells open the Changes tab. These types do not carry a feed
 // row id, so they get the tab without an &event= deep link.
 const MONITOR_TYPES = new Set([
@@ -61,11 +61,27 @@ export function openNotification(
 ): void {
   if (!n.is_read) void markRead([n.id]).then(() => notifyNotificationsChanged(source)).catch(() => {})
   if (n.target_id) {
-    // A new-host bell carries the discovered names in metadata. Route to the
-    // Changes tab filtered to the first host instead of the generic target
-    // landing page (B4).
     const hosts = n.metadata?.hosts
-    const first = Array.isArray(hosts) && typeof hosts[0] === 'string' ? hosts[0] : ''
+    const entries = n.metadata?.entries
+    const firstHost = Array.isArray(hosts) && typeof hosts[0] === 'string' && hosts[0]
+      ? hosts[0]
+      : Array.isArray(entries) && entries[0] && typeof entries[0] === 'object' && typeof (entries[0] as Record<string, unknown>).host === 'string'
+        ? String((entries[0] as Record<string, unknown>).host)
+        : ''
+    if (n.type === 'new_host') {
+      const metaChangeID = typeof n.metadata?.change_id === 'string' ? n.metadata.change_id : ''
+      const rowChangeID = typeof n.change_id === 'string' ? n.change_id : ''
+      const deepEventID = n.metadata?.source === 'deep' ? n.id : ''
+      const newHostEventID = metaChangeID || rowChangeID || deepEventID
+      if (newHostEventID) {
+        navigate(`/targets/${n.target_id}?tab=monitor&event=${encodeURIComponent(newHostEventID)}`)
+      } else if (firstHost) {
+        navigate(`/targets/${n.target_id}?tab=monitor&q=${encodeURIComponent(firstHost)}`)
+      } else {
+        navigate(`/targets/${n.target_id}?tab=monitor`)
+      }
+      return
+    }
     const eventID = n.metadata?.change_id || n.metadata?.event_id || n.change_id
     if (FEED_EVENT_TYPES.has(n.type) && typeof eventID === 'string' && eventID) {
       navigate(`/targets/${n.target_id}?tab=monitor&event=${encodeURIComponent(eventID)}`)
@@ -76,8 +92,8 @@ export function openNotification(
     } else if (FINDING_TAB[n.type]) {
       navigate(`/targets/${n.target_id}?tab=${FINDING_TAB[n.type]}`)
     } else {
-      navigate(first
-        ? `/targets/${n.target_id}?tab=monitor&q=${encodeURIComponent(first)}`
+      navigate(firstHost
+        ? `/targets/${n.target_id}?tab=monitor&q=${encodeURIComponent(firstHost)}`
         : `/targets/${n.target_id}`)
     }
   }

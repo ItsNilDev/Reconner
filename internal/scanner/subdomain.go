@@ -248,7 +248,11 @@ func (s *SubdomainScanner) Run(ctx context.Context, targetID, domain string, log
 	// Historical eager rows are revalidated, but deliberately merged only after
 	// permutation generation so 20k old junk labels cannot explode into hundreds
 	// of thousands of new mutations.
+	normApex := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 	mu.Lock()
+	if normApex != "" && isValidSubdomain(normApex, normApex) {
+		found[normApex] = true
+	}
 	for _, name := range legacyCandidates {
 		found[name] = true
 	}
@@ -318,7 +322,7 @@ func (s *SubdomainScanner) Run(ctx context.Context, targetID, domain string, log
 	// project per round would drown the bell. The watch tier reports NEW ELIGIBLE
 	// SCOPE instead (the grouped scope_landed message), which is the signal the
 	// operator actually acts on.
-	if startSubCount > 0 && !watchMode {
+	if startSubCount > 0 && !watchMode && !deferNewHostNotify(ctx) {
 		s.notifyNewHosts(ctx, targetID, domain, beforeNames)
 	}
 

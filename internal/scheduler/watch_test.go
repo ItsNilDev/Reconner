@@ -378,12 +378,14 @@ func TestWatchLinkedMixedScopeOnlyEnumeratesWildcardRoots(t *testing.T) {
 		('w-mix-pa1','w-mix-p','e1','*.foo.com','wildcard',1,1,1,1),
 		('w-mix-pa2','w-mix-p','e2','bar.com','domain',0,1,1,1),
 		('w-mix-pa3','w-mix-p','e3','https://baz.com/','url',0,1,1,1),
-		('w-mix-pa4','w-mix-p','e4','https://qux.com/*','url',1,1,1,1)`)
+		('w-mix-pa4','w-mix-p','e4','https://qux.com/*','url',0,1,1,1),
+		('w-mix-pa5','w-mix-p','e5','https://subpath.com/Salaries/*','url',0,1,1,1)`)
 	_, _ = s.db.Exec(`INSERT INTO assets(id,target_id,name,value,kind,asset_type,approval_status) VALUES
 		('w-mix-a1','w-mix','','*.foo.com','web','wildcard','approved'),
 		('w-mix-a2','w-mix','','bar.com','web','domain','approved'),
 		('w-mix-a3','w-mix','','https://baz.com/','web','url','approved'),
-		('w-mix-a4','w-mix','','https://qux.com/*','web','url','approved')`)
+		('w-mix-a4','w-mix','','https://qux.com/*','web','url','approved'),
+		('w-mix-a5','w-mix','','https://subpath.com/Salaries/*','web','url','approved')`)
 
 	state, err := s.loadTaskScopeState(ctx, "w-mix")
 	if err != nil {
@@ -400,7 +402,7 @@ func TestWatchLinkedMixedScopeOnlyEnumeratesWildcardRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"*.foo.com", "bar.com", "https://baz.com/"}; !reflect.DeepEqual(seeds, want) {
+	if want := []string{"*.foo.com", "bar.com", "https://baz.com/", "https://qux.com/*", "https://subpath.com/Salaries/*"}; !reflect.DeepEqual(seeds, want) {
 		t.Fatalf("mixed watch seeds=%v, want %v", seeds, want)
 	}
 }
