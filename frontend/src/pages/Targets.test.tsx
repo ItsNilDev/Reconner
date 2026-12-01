@@ -158,6 +158,22 @@ describe('Targets card navigation and unified selection', () => {
     expect(screen.getByLabelText('Select Beta')).not.toBeChecked()
     expect(betaCard).not.toHaveClass('ring-1')
 
+    // In selection mode, clicking a card body or title toggles selection instead of navigating.
+    fireEvent.click(within(betaCard).getByText('Subdomains'))
+    expect(screen.getByText('3 selected')).toBeInTheDocument()
+    expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Alpha' })).not.toBeInTheDocument()
+    await user.click(within(betaCard).getByText('Beta'))
+
+    // Shift+Click on a card body selects the full range.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await user.click(screen.getByLabelText('Select Alpha'))
+    fireEvent.click(gammaCard, { shiftKey: true })
+    expect(screen.getByText('3 selected')).toBeInTheDocument()
+    expect(screen.getByLabelText('Select Beta')).toBeChecked()
+    expect(screen.queryByText('Detail page opened')).not.toBeInTheDocument()
+    await user.click(within(betaCard).getByText('Beta'))
+
     // Escape does not clear selection while a modal is open.
     await user.click(screen.getByRole('button', { name: 'Delete selected' }))
     expect(screen.getByRole('dialog', { name: 'Delete Selected Projects' })).toBeInTheDocument()
@@ -179,6 +195,10 @@ describe('Targets card navigation and unified selection', () => {
     expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
     const selectVisibleBtn = screen.getByRole('button', { name: 'Select visible' })
     await waitFor(() => expect(selectVisibleBtn).toHaveFocus())
+
+    // Exiting selection mode restores full-card click-to-open.
+    await user.click(within(gammaCard).getByText('Subdomains'))
+    expect(screen.getByText('Detail page opened')).toBeInTheDocument()
   })
 
   it('warns that coverage-hidden selected projects are not included in Reset', async () => {

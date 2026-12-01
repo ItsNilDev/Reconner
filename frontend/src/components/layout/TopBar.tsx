@@ -357,12 +357,12 @@ export const TopBar = () => {
                               {hostPreview.entries.slice(0, 4).map(entry => {
                                 const hasStatus = typeof entry.status === 'number' && Number.isInteger(entry.status) && entry.status >= 100 && entry.status <= 599
                                 return (
-                                  <span key={entry.host} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 text-[10px]">
-                                    <span className="truncate font-mono text-text-primary" title={entry.host}>{entry.host}</span>
-                                    <span className={cn('font-mono tabular-nums', hasStatus ? statusCodeColor(entry.status!) : 'text-text-muted')}>
+                                  <span key={entry.host} className="flex items-center gap-x-1.5 min-w-0 text-[10px]">
+                                    <span className="min-w-0 truncate font-mono text-text-primary" title={entry.host}>{entry.host}</span>
+                                    <span className={cn('shrink-0 font-mono tabular-nums', hasStatus ? statusCodeColor(entry.status!) : 'text-text-muted')}>
                                       {hasStatus ? entry.status : 'DNS'}
                                     </span>
-                                    <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })} className="!px-1 !py-0 !text-[9px]">
+                                    <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })} className="shrink-0 !px-1 !py-0 !text-[9px]">
                                       {entry.severity}
                                     </Badge>
                                   </span>

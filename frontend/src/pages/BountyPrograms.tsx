@@ -227,8 +227,11 @@ export default function BountyPrograms() {
   }
   const handleToggleProgramSelect = (id: string, index: number, shiftKey: boolean) => {
     const visibleIds = programs.map(p => p.id)
-    setProgramSelected(prev => applyRangeSelection(prev, visibleIds, id, index, lastSelectedIndexRef.current, shiftKey))
+    // Capture the previous anchor explicitly: React may evaluate the updater
+    // eagerly, so reading the ref inside it would pick up the new anchor.
+    const anchor = lastSelectedIndexRef.current
     lastSelectedIndexRef.current = index
+    setProgramSelected(prev => applyRangeSelection(prev, visibleIds, id, index, anchor, shiftKey))
   }
   const allPageSelected = programs.length > 0 && programs.every(p => programSelected.has(p.id))
   const toggleSelectAllPage = () => {
@@ -784,7 +787,7 @@ function ProgramCard({ program:p, favorite, selected, anySelected, onToggleSelec
       )}
       onClick={e => {
         if (shouldIgnoreCardClick(e)) return
-        if (e.ctrlKey || e.metaKey) {
+        if (anySelected || e.ctrlKey || e.metaKey) {
           e.preventDefault()
           onToggleSelect(e.shiftKey)
           return
@@ -804,14 +807,18 @@ function ProgramCard({ program:p, favorite, selected, anySelected, onToggleSelec
           <ProgramLogo src={p.logo_url} name={p.name} size="md" />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <h2 className="text-sm font-semibold min-w-0 max-w-full">
-                <button
-                  type="button"
-                  onClick={onOpen}
-                  className="block w-full truncate text-left hover:text-accent focus:outline-none focus:underline"
-                >
-                  {p.name}
-                </button>
+              <h2 className="text-sm font-semibold min-w-0 max-w-full truncate">
+                {anySelected ? (
+                  <span className="block w-full truncate text-left">{p.name}</span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onOpen}
+                    className="block w-full truncate text-left hover:text-accent focus:outline-none focus:underline"
+                  >
+                    {p.name}
+                  </button>
+                )}
               </h2>
               <span className={cn('text-[9px] px-1.5 py-0.5 rounded border shrink-0', providerTone(p.provider))}>{providerLabel(p.provider)}</span>
               {p.status && p.status !== 'live' && <span className="text-[9px] px-1.5 py-0.5 rounded border border-white/10 bg-white/5 text-text-muted shrink-0 capitalize">{p.status}</span>}

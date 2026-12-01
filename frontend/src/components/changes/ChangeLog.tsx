@@ -247,8 +247,8 @@ function NewHostsSection({ items }: { items: ChangeEntry[] }) {
           const metaLine = [entry.title, entry.server].filter(Boolean).join(' · ')
           return (
             <div key={entry.host} className="py-1.5 first:pt-0 last:pb-0">
-              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2.5 text-xs">
-                <div className="min-w-0 truncate font-mono">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <div className="min-w-0 break-all font-mono">
                   {entryHref ? (
                     <a
                       href={entryHref}
@@ -264,11 +264,9 @@ function NewHostsSection({ items }: { items: ChangeEntry[] }) {
                   )}
                 </div>
                 <HostStatusBadge status={entry.status} />
-                <div className="flex w-16 justify-end">
-                  <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })}>
-                    {entry.severity}
-                  </Badge>
-                </div>
+                <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })} className="shrink-0">
+                  {entry.severity}
+                </Badge>
               </div>
               {metaLine && (
                 <p className="mt-0.5 truncate text-[10px] text-text-muted" title={metaLine}>
@@ -966,9 +964,9 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
                       return (
                         <div
                           key={entry.host}
-                          className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 px-2.5 py-1.5 text-xs"
+                          className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 text-xs"
                         >
-                          <div className="min-w-0 truncate font-mono">
+                          <div className="min-w-0 break-all font-mono">
                             {entryHref ? (
                               <a
                                 href={entryHref}
@@ -984,11 +982,9 @@ export default function ChangeLog({ targetId, compact, initialEventId, initialQu
                             )}
                           </div>
                           <HostStatusBadge status={entry.status} />
-                          <div className="flex w-16 justify-end">
-                            <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })}>
-                              {entry.severity}
-                            </Badge>
-                          </div>
+                          <Badge variant={changeBadgeVariant({ severity: entry.severity, change_type: 'new_host' })} className="shrink-0">
+                            {entry.severity}
+                          </Badge>
                         </div>
                       )
                     })}

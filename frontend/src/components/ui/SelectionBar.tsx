@@ -249,6 +249,9 @@ export function BulkSelectionBar({
           )}
         </div>
         {warnings && <div className="space-y-0.5 text-xs text-severity-medium">{warnings}</div>}
+        {!escapeDisabled && (
+          <span className="text-[10px] text-text-muted">Click cards to select · Esc to exit</span>
+        )}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {actions}

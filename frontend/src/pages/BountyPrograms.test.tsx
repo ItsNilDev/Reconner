@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -141,7 +141,21 @@ describe('BountyPrograms card navigation and unified selection', () => {
     await user.click(screen.getByTitle('Remove from favorites'))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
-    // Clicking anywhere on the card body opens the program modal even while selected.
+    // In selection mode, clicking the card body or title toggles selection instead of opening.
+    await user.click(screen.getByText('A test program.'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText('1 selected')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Select page' })).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('Select Acme Corp'))
+    await user.click(screen.getByText('Acme Corp'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText('1 selected')).not.toBeInTheDocument()
+
+    // Exiting selection mode restores click-to-open on the card body.
+    await user.click(screen.getByLabelText('Select Acme Corp'))
+    const bar = screen.getByRole('region', { name: 'Bulk actions' })
+    await user.click(within(bar).getByRole('button', { name: 'Clear' }))
     await user.click(screen.getByText('A test program.'))
     await waitFor(() => expect(screen.getByRole('dialog', { name: 'Acme Corp' })).toBeInTheDocument())
   })
@@ -184,6 +198,18 @@ describe('BountyPrograms card navigation and unified selection', () => {
     // Escape clears selection when no modal is open.
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('region', { name: 'Bulk actions' })).not.toBeInTheDocument()
+
+    // Clicking a card body in selection mode toggles it; Shift+Click selects a range.
+    fireEvent.click(acmeCard, { ctrlKey: true })
+    expect(screen.getByText('1 selected')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(within(gammaCard).getByText('A test program.'), { shiftKey: true })
+    expect(screen.getByText('3 selected')).toBeInTheDocument()
+    expect(screen.getByLabelText('Select Beta Labs')).toBeChecked()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(within(acmeCard).getByText('A test program.'))
+    expect(screen.getByText('2 selected')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
 
     // Select page selects all visible programs and Clear restores focus to Select page.
     await user.click(screen.getByRole('button', { name: 'Select page' }))

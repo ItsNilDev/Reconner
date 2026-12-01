@@ -166,9 +166,13 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
 
   const handleToggleSelect = (id: string, index: number, shiftKey: boolean) => {
     const visibleIds = sortedTargets.map(t => t.id)
-    setSelected(prev => applyRangeSelection(prev, visibleIds, id, index, lastSelectedIndexRef.current, shiftKey))
+    // Capture the previous anchor explicitly: React may evaluate the updater
+    // eagerly, so reading the ref inside it would pick up the new anchor.
+    const anchor = lastSelectedIndexRef.current
     lastSelectedIndexRef.current = index
+    setSelected(prev => applyRangeSelection(prev, visibleIds, id, index, anchor, shiftKey))
   }
+  const inSelectionMode = selected.size > 0
   const allSelected = coverageTargets.length > 0 && coverageTargets.every(t => selected.has(t.id))
   const toggleSelectAll = () => {
     lastSelectedIndexRef.current = null
@@ -541,7 +545,7 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                   )}
                   onClick={e => {
                     if (shouldIgnoreCardClick(e)) return
-                    if (e.ctrlKey || e.metaKey) {
+                    if (inSelectionMode || e.ctrlKey || e.metaKey) {
                       e.preventDefault()
                       handleToggleSelect(t.id, idx, e.shiftKey)
                       return
@@ -562,13 +566,19 @@ export default function Targets({ filterKind }: { filterKind?: 'web' | 'network'
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className={cn('w-2 h-2 rounded-full shrink-0', dot[t.scan_status] || 'bg-text-muted')} />
-                          <Link
-                            to={`/targets/${t.id}`}
-                            title={`Open ${t.name || t.domain}`}
-                            className="text-sm font-semibold truncate text-left hover:text-accent focus:outline-none focus:underline"
-                          >
-                            {t.name || t.domain}
-                          </Link>
+                          {inSelectionMode ? (
+                            <span className="text-sm font-semibold truncate text-left" title={t.name || t.domain}>
+                              {t.name || t.domain}
+                            </span>
+                          ) : (
+                            <Link
+                              to={`/targets/${t.id}`}
+                              title={`Open ${t.name || t.domain}`}
+                              className="text-sm font-semibold truncate text-left hover:text-accent focus:outline-none focus:underline"
+                            >
+                              {t.name || t.domain}
+                            </Link>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           {/* Coverage badge: the tier the project runs. */}

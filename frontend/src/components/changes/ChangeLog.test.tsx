@@ -724,6 +724,13 @@ describe('ChangeLog consolidated New hosts cards', () => {
     expect(screen.getByText('h6.watsons.com').closest('a')).toBeNull()
     expect(screen.getByText('200')).toBeInTheDocument()
     expect(screen.getAllByText('403')).toHaveLength(2)
+    // Status and severity sit inline with the host, not pinned to the far right.
+    const hostRow = screen.getByText('admin.watsons.com').parentElement?.parentElement
+    expect(hostRow).toHaveClass('flex', 'flex-wrap', 'items-center')
+    expect(hostRow).toHaveTextContent('admin.watsons.com')
+    expect(hostRow?.textContent).toBe('admin.watsons.com200medium')
+    expect(document.body.innerHTML).not.toContain('grid-cols-[minmax(0,1fr)_auto_auto]')
+    expect(document.body.innerHTML).not.toContain('w-16 justify-end')
     expect(document.body.textContent).not.toContain('in scope')
     expect(document.body.textContent).not.toContain('out of scope')
 
